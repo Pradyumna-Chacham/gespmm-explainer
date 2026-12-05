@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- A 4x4 sparse matrix: a few filled cells on a dark tile, one row highlighted (one warp, one row) -->
+  <rect width="64" height="64" rx="14" fill="#16213a"/>
+  <rect x="8" y="22" width="48" height="12" rx="4" fill="#2b5fd9" opacity=".35"/>
+  <g fill="#3a4766">
+    <rect x="10" y="10" width="8" height="8" rx="2"/><rect x="34" y="10" width="8" height="8" rx="2"/>
+    <rect x="10" y="34" width="8" height="8" rx="2"/><rect x="22" y="34" width="8" height="8" rx="2"/><rect x="34" y="34" width="8" height="8" rx="2"/>
+    <rect x="22" y="46" width="8" height="8" rx="2"/><rect x="46" y="46" width="8" height="8" rx="2"/>
+    <rect x="46" y="10" width="8" height="8" rx="2"/><rect x="46" y="34" width="8" height="8" rx="2"/><rect x="10" y="46" width="8" height="8" rx="2"/><rect x="34" y="46" width="8" height="8" rx="2"/><rect x="22" y="10" width="8" height="8" rx="2"/>
+  </g>
+  <g fill="#7ea3ff">
+    <rect x="22" y="10" width="8" height="8" rx="2"/><rect x="46" y="10" width="8" height="8" rx="2"/>
+    <rect x="10" y="34" width="8" height="8" rx="2"/><rect x="46" y="46" width="8" height="8" rx="2"/>
+  </g>
+  <g fill="#ffb454">
+    <rect x="10" y="24" width="8" height="8" rx="2"/><rect x="34" y="24" width="8" height="8" rx="2"/><rect x="46" y="24" width="8" height="8" rx="2"/>
+  </g>
+</svg>

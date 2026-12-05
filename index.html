@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview · GE-SpMM Retuned</title><link rel="icon" type="image/svg+xml" href="assets/favicon.svg"><link rel="stylesheet" href="assets/style.css">
+<style>
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;margin:14px 0 24px}
+.card{display:block;text-decoration:none;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow);color:var(--body)}
+.card:hover{border-color:var(--accent)}
+.card .ct{display:block;font-weight:700;color:var(--ink);margin-bottom:2px}
+.card .cn{color:var(--muted);font-size:12.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;display:block}
+.card .cd{font-size:14.5px;line-height:1.45;display:block}
+.route{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:14px 0}
+.route>div{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 16px}
+.route h3{margin:0 0 6px;font-size:16px}
+.route ol{margin:0;padding-left:20px;font-size:15px}
+</style></head>
+<body><div class="topbar"></div><div class="layout"><nav class="sidebar" aria-label="Pages"></nav>
+<main>
+<div class="kicker">Overview</div>
+<h1>GE-SpMM Retuned</h1>
+<p class="lede">We took a well-known 2020 GPU paper on sparse matrix multiplication, tested it again on a 2025 GPU, and asked which of its ideas still work, why the published kernel loses there, and what can replace the parts that fail. This site explains the whole project from first principles.</p>
+<div class="plain"><div class="lbl">In plain words</div><p>Graph neural networks spend a lot of their time on one kind of multiplication that mostly shuffles numbers around. A 2020 paper found a faster way to do it on graphics chips. On a new chip, its code runs slower than NVIDIA's own library, and we found out that the reason is a detail of how the compiler turns the code into instructions, not the paper's ideas. We then built a family of kernels that picks the best method for each graph, plus a version for ordinary CPUs, and measured everything carefully, including where we did not win.</p></div>
+<div class="toc"><strong>On this page</strong><ol>
+<li><a href="#what">What the project is</a></li>
+<li><a href="#question">The question</a></li>
+<li><a href="#findings">Five findings</a></li>
+<li><a href="#numbers">The headline numbers</a></li>
+<li><a href="#read">How to read this site</a></li>
+<li><a href="#pages">All pages</a></li>
+<li><a href="#team">Who made it</a></li>
+</ol></div>
+
+<h2 id="what">What the project is</h2>
+<p>The operation at the centre is <a class="term" href="glossary.html#term-spmm">SpMM</a>: multiplying a sparse matrix (one that is almost all zeros) by a dense matrix. In graph neural networks it is the step where every node adds up its neighbours' feature vectors, and it takes about 26% of one training epoch in our two-layer test network <span class="src">report §1</span>. Page 1 explains it with a four-node example.</p>
+<p>The project, for the course CSC 548 at NC State, has four parts:</p>
+<ol>
+<li><strong>Re-test.</strong> GE-SpMM (Huang and colleagues, SC'20) was tuned on Pascal and Turing GPUs in 2020. We reproduce its kernel on six GPUs, including a Blackwell-generation RTX 5060 Ti <span class="src">report §4</span>.</li>
+<li><strong>Add load balancing.</strong> We add a deterministic merge-path kernel that splits work evenly even when a few graph nodes have huge numbers of neighbours, plus half-precision (fp16 and bf16) support <span class="src">report §3</span>.</li>
+<li><strong>Add a learned selector.</strong> A small model called <code>auto</code> looks at the graph's structure and picks the best kernel setting for it <span class="src">report §3</span>.</li>
+<li><strong>Build a CPU twin.</strong> A multi-threaded CPU version, compared with Intel's MKL and AMD's AOCL-Sparse on a 16-core EPYC processor <span class="src">report §3</span>.</li>
+</ol>
+<figure>
+<svg viewBox="0 0 800 330" role="img" aria-label="Project map. Background, then the paper, then reproduction and measurement, then the compiler finding. From there three parts we built: GPU kernels, a learned selector and a CPU twin, which all feed into the results and limits pages. Each box links to its page."><defs><marker id="im-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted)"/></marker></defs>
+<a href="01-problem.html" style="cursor:pointer"><rect x="15" y="20" width="170" height="76" rx="10" style="fill:var(--c6);fill-opacity:0.16;stroke:var(--c6);stroke-width:2"/><text x="100.0" y="53" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Background</text><text x="100.0" y="76" class="s-muted" font-size="14" text-anchor="middle">pages 1 to 3</text></a><a href="04-paper.html" style="cursor:pointer"><rect x="215" y="20" width="170" height="76" rx="10" style="fill:var(--c1);fill-opacity:0.16;stroke:var(--c1);stroke-width:2"/><text x="300.0" y="53" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">The GE-SpMM paper</text><text x="300.0" y="76" class="s-muted" font-size="14" text-anchor="middle">page 4</text></a><a href="06-method.html" style="cursor:pointer"><rect x="415" y="20" width="170" height="76" rx="10" style="fill:var(--c1);fill-opacity:0.16;stroke:var(--c1);stroke-width:2"/><text x="500.0" y="53" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Reproduce, measure</text><text x="500.0" y="76" class="s-muted" font-size="14" text-anchor="middle">pages 6 and 7</text></a><a href="08-compiler.html" style="cursor:pointer"><rect x="615" y="20" width="170" height="76" rx="10" style="fill:var(--c5);fill-opacity:0.16;stroke:var(--c5);stroke-width:2"/><text x="700.0" y="53" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Find the gap</text><text x="700.0" y="76" class="s-muted" font-size="14" text-anchor="middle">compiler, page 8</text></a><path d="M187 58 L213 58" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M387 58 L413 58" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M587 58 L613 58" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M700 98 L700 150 L100 150" style="stroke:var(--muted);stroke-width:2;fill:none"/><text x="400" y="140" class="s-muted" font-size="14" text-anchor="middle">what can replace the failing part</text><path d="M100 150 L100 186" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M300 150 L300 186" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M500 150 L500 186" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><a href="05-built.html" style="cursor:pointer"><rect x="15" y="190" width="170" height="76" rx="10" style="fill:var(--c3);fill-opacity:0.16;stroke:var(--c3);stroke-width:2"/><text x="100.0" y="223" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Our GPU kernels</text><text x="100.0" y="246" class="s-muted" font-size="14" text-anchor="middle">merge path, page 5</text></a><a href="09-selector.html" style="cursor:pointer"><rect x="215" y="190" width="170" height="76" rx="10" style="fill:var(--c4);fill-opacity:0.16;stroke:var(--c4);stroke-width:2"/><text x="300.0" y="223" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Learned selector</text><text x="300.0" y="246" class="s-muted" font-size="14" text-anchor="middle">auto, page 9</text></a><a href="10-cpu.html" style="cursor:pointer"><rect x="415" y="190" width="170" height="76" rx="10" style="fill:var(--c2);fill-opacity:0.16;stroke:var(--c2);stroke-width:2"/><text x="500.0" y="223" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">CPU twin</text><text x="500.0" y="246" class="s-muted" font-size="14" text-anchor="middle">page 10</text></a><a href="07-gpu-results.html" style="cursor:pointer"><rect x="615" y="190" width="170" height="76" rx="10" style="fill:var(--c6);fill-opacity:0.16;stroke:var(--c6);stroke-width:2"/><text x="700.0" y="223" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Results and limits</text><text x="700.0" y="246" class="s-muted" font-size="14" text-anchor="middle">pages 7 and 11</text></a><path d="M100 268 L100 292 L700 292 L700 270" marker-end="url(#im-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M300 268 L300 292" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M500 268 L500 292" style="stroke:var(--muted);stroke-width:2;fill:none"/><text x="400" y="316" class="s-muted" font-size="14" text-anchor="middle">Click any box to open that page.</text>
+</svg>
+<figcaption>Illustration: how the pages of this site connect. The boxes are links.</figcaption>
+</figure>
+
+<h2 id="question">The question</h2>
+<p><strong>Which of GE-SpMM's tricks still work on a 2025 GPU, why do the ones that fail, and what replaces them?</strong> That is the title question of our report. A good answer needs three things: a fair reproduction, an explanation for any difference, and a measured replacement that is honest about its limits.</p>
+
+<h2 id="findings">Five findings</h2>
+<ol>
+<li><strong>The ideas survive.</strong> With our own implementation, coalesced row caching (CRC) still beats a naive kernel on the RTX 5060 Ti: CRC's time is 0.92 of the naive kernel's, against 0.67 to 0.78 on older GPUs. The benefit shrinks on Blackwell but never turns into a loss <span class="src">report §5</span>. Pages 4 and 8.</li>
+<li><strong>The published kernel's loss on Blackwell is a compiler effect.</strong> The authors' kernel reaches only 0.91 times cuSPARSE at feature width N = 512 on the 5060 Ti (0.27 times at N = 16) <span class="src">report §5</span>. The reason is not the cache or the hardware: nvcc does not unroll the kernel's inner loop for this chip, so each warp has only one memory load in flight, and three source lines fix it <span class="src">report §5</span>. No newer toolkit fixes it (CUDA 12.8 to 13.3), and no CUDA older than 12.8 can target this chip, so the paper-era compiler cannot be tried here <span class="src">report §5</span>. Page 8.</li>
+<li><strong>A learned choice, including merge path, wins.</strong> <code>auto</code> is 1.36 times faster than the best cuSPARSE algorithm over 118 matrices on the 5060 Ti, 1.18 times on the 27 held-out matrices the selector never saw, and 1.17 times on real graphs alone. These are medians of three replicas <span class="src">report §5</span>. A full training epoch is 1.48 times faster than with the fastest of DGL, PyG and torch.sparse <span class="src">report §5</span>. Pages 5, 7 and 9.</li>
+<li><strong>The CPU twin is competitive.</strong> Our merge-path CPU kernel reaches 1.07 times the best of MKL and AOCL-Sparse on a 16-core EPYC, range 1.07 to 1.08 across replicas <span class="src">report §6</span>. Page 10.</li>
+<li><strong>The honest limits.</strong> On an RTX PRO 6000 we only tie cuSPARSE (0.99 times), and on an RTX 2080 Super we lose (0.89 times), both with the selector trained on the 5060 Ti. Retrained on each of those GPUs, auto wins on both (1.15 times on the PRO 6000, 1.07 times on the 2080 Super). Online autotuning beats our selector over long runs. Several optimisations we tried did not pay <span class="src">report §5</span>, <span class="src">report §10</span>. Page 11.</li>
+</ol>
+
+<h2 id="numbers">The headline numbers</h2>
+<div class="stats">
+<div class="stat good"><div class="v">1.36&times;</div><div class="k">auto over best cuSPARSE, 118 matrices, RTX 5060 Ti (median of 3 replicas, range 1.358 to 1.360) <span class="src">report §5</span></div></div>
+<div class="stat good"><div class="v">1.18&times;</div><div class="k">same, on the 27 held-out matrices (range 1.182 to 1.183) <span class="src">report §5</span></div></div>
+<div class="stat good"><div class="v">1.48&times;</div><div class="k">faster GCN training epoch than the fastest of DGL, PyG, torch.sparse <span class="src">report §5</span></div></div>
+<div class="stat acc"><div class="v">1.07&times;</div><div class="k">CPU kernel over the best of MKL and AOCL-Sparse, 16-core EPYC <span class="src">report §6</span></div></div>
+<div class="stat"><div class="v">0.99&times;</div><div class="k">a tie with cuSPARSE on the RTX PRO 6000 with the 5060 Ti selector (1.15&times; retrained) <span class="src">report §5</span></div></div>
+<div class="stat bad"><div class="v">0.89&times;</div><div class="k">a loss on the RTX 2080 Super with the 5060 Ti selector (1.07&times; retrained) <span class="src">report §5</span></div></div>
+</div>
+<div class="note"><span class="lbl">How to read these</span><p>A speedup is the time of the best cuSPARSE algorithm divided by our time, as a geometric mean over (matrix, N) cells, so 1.36&times; means 36% less time on average and below 1.0 means we are slower. Each run times all variants in the same process, so the ratios do not depend on which node or day it ran on <span class="src">report §4</span>. The pooled number is higher than the held-out one partly because the 42 synthetic grids are an easy case (1.76&times; on grids), so we lead with the held-out and real-graph numbers <span class="src">report §5</span>.</p></div>
+
+<h2 id="read">How to read this site</h2>
+<p>Every page starts with an "In plain words" box, then goes deeper. Technical terms are defined the first time they appear, and link to the glossary. Every number carries a small tag naming where it comes from: <span class="src">report §5</span> is a section of our final report, <span class="src">paper §V-B</span> is the GE-SpMM paper, and <span class="src">D-204</span> is an entry in our decision log. Pick the route that fits you:</p>
+<div class="route">
+<div><h3>No computing background</h3><ol>
+<li><a href="01-problem.html">1. The problem</a></li><li><a href="02-csr.html">2. Storing a sparse matrix</a></li><li><a href="03-gpu.html">3. How a GPU works</a></li><li><a href="04-paper.html">4. The paper</a></li><li>Then this page's findings, and <a href="11-limits.html">limits</a></li></ol></div>
+<div><h3>Computer science reader</h3><ol>
+<li><a href="04-paper.html">4. The paper</a> (skim 1 to 3 if familiar)</li><li><a href="05-built.html">5. What we built</a></li><li><a href="08-compiler.html">8. The compiler finding</a></li><li><a href="09-selector.html">9. Choosing a configuration</a></li><li><a href="10-cpu.html">10. The CPU track</a></li></ol></div>
+<div><h3>Grader or reviewer</h3><ol>
+<li><a href="06-method.html">6. How we measured</a></li><li><a href="07-gpu-results.html">7. GPU results</a></li><li><a href="11-limits.html">11. Limits and negative results</a></li><li><a href="reproduce.html">Code, data and reproducing</a></li><li><a href="glossary.html">Glossary</a></li></ol></div>
+</div>
+
+<h2 id="pages">All pages</h2>
+<div class="cards">
+<a class="card" href="01-problem.html"><span class="cn">Foundations 1</span><span class="ct">The problem: graphs and SpMM</span><span class="cd">What a graph neural network layer computes and why it is a sparse-times-dense multiplication.</span></a>
+<a class="card" href="02-csr.html"><span class="cn">Foundations 2</span><span class="ct">Storing a sparse matrix (CSR)</span><span class="cd">The three-array format, row length, skew, and why we keep plain CSR.</span></a>
+<a class="card" href="03-gpu.html"><span class="cn">Foundations 3</span><span class="ct">How a GPU works</span><span class="cd">Warps, memory levels, coalescing, occupancy and the roofline, from scratch.</span></a>
+<a class="card" href="04-paper.html"><span class="cn">Foundations 4</span><span class="ct">The GE-SpMM paper</span><span class="cd">Coalesced row caching and warp merging explained step by step.</span></a>
+<a class="card" href="05-built.html"><span class="cn">Our work 5</span><span class="ct">What we built</span><span class="cd">The kernel family, merge path, half precision, the selector and the PyTorch operator.</span></a>
+<a class="card" href="06-method.html"><span class="cn">Our work 6</span><span class="ct">How we measured</span><span class="cd">118 matrices, same-run timing, noise, replicas, baselines and the freeze.</span></a>
+<a class="card" href="07-gpu-results.html"><span class="cn">Results 7</span><span class="ct">GPU results</span><span class="cd">Headline speedups, six GPUs, load balance, precision, other libraries, end-to-end GCN.</span></a>
+<a class="card" href="08-compiler.html"><span class="cn">Results 8</span><span class="ct">The compiler finding</span><span class="cd">Why the authors' kernel loses on Blackwell, and the three lines that fix it.</span></a>
+<a class="card" href="09-selector.html"><span class="cn">Results 9</span><span class="ct">Choosing a configuration</span><span class="cd">The nearest-neighbour selector, online autotuning and the hybrid.</span></a>
+<a class="card" href="10-cpu.html"><span class="cn">Results 10</span><span class="ct">The CPU track</span><span class="cd">The OpenMP kernel against MKL and AOCL-Sparse, scaling and rejected optimisations.</span></a>
+<a class="card" href="11-limits.html"><span class="cn">Results 11</span><span class="ct">What didn't work, and limits</span><span class="cd">Ties, losses, negative results, hypotheses and threats to validity.</span></a>
+<a class="card" href="glossary.html"><span class="cn">Reference</span><span class="ct">Glossary</span><span class="cd">Every technical term, with a plain definition and a link to its page.</span></a>
+<a class="card" href="reproduce.html"><span class="cn">Reference</span><span class="ct">Code, data and reproducing</span><span class="cd">Repository layout, data release, and how a number is produced.</span></a>
+</div>
+
+<h2 id="team">Who made it</h2>
+<p>Pradyumna Chacham and Narasimhareddy Dilip Kumar Irala, North Carolina State University, Fall 2026, for CSC 548. The GE-SpMM paper is by Guyue Huang, Guohao Dai, Yu Wang and Huazhong Yang (Tsinghua University, SC'20). This site explains our report, "GE-SpMM Retuned: Which Sparse-Matrix Tricks Survive on a 2025 GPU, and Why".</p>
+
+<section class="learn"><h2>Learn more</h2><ul>
+<li><a href="https://doi.org/10.1109/SC41405.2020.00076">GE-SpMM paper (SC'20)</a> and <a href="https://arxiv.org/abs/2007.03179">arXiv</a> <span class="why">the paper this project re-tests</span></li>
+<li><a href="https://docs.nvidia.com/cuda/cusparse/">cuSPARSE documentation</a> <span class="why">the vendor library we compare against</span></li>
+<li><a href="https://arxiv.org/abs/1609.02907">Kipf and Welling, GCN</a> <span class="why">the network whose aggregation step is SpMM</span></li>
+<li><a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">NVIDIA CUDA C++ Programming Guide</a> <span class="why">the reference for everything GPU on page 3</span></li>
+</ul></section>
+<nav class="pager"></nav>
+</main></div>
+<script src="assets/site.js"></script>
+</body></html>

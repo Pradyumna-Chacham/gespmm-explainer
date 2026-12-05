@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How a GPU works · GE-SpMM Retuned</title><link rel="icon" type="image/svg+xml" href="assets/favicon.svg"><link rel="stylesheet" href="assets/style.css">
+<style>
+.sec{fill:var(--surface-2);stroke:var(--line);stroke-width:1}
+.sec.on{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2}
+.ln{stroke:var(--c2);stroke-width:1;opacity:.75}
+.lane{fill:var(--c1)}
+.rf-axis{stroke:var(--muted);stroke-width:1.2;fill:none}
+.rf-grid{stroke:var(--line);stroke-width:1}
+.rf-roof{stroke:var(--c1);stroke-width:3.5;fill:none}
+.rf-roof2{stroke:var(--c1);stroke-width:3.5;fill:none;stroke-dasharray:3 5;opacity:.55}
+.rf-mark{fill:var(--c2);stroke:var(--surface);stroke-width:2;cursor:grab}
+.rf-ref{stroke:var(--c3);stroke-width:2;stroke-dasharray:5 4;fill:none}
+.tl-bar{fill:var(--c1)}
+.tl-bar2{fill:var(--c2)}
+</style></head>
+<body><div class="topbar"></div><div class="layout"><nav class="sidebar" aria-label="Pages"></nav>
+<main>
+<div class="kicker">Foundations</div>
+<h1>How a GPU works</h1>
+<p class="lede">To understand why SpMM is hard on a GPU, and why a small difference in compiler output can change speed by a large factor, you need a small mental model of the machine. This page builds it from nothing: threads, warps, memory levels, and the two ideas (coalescing and the roofline) that explain most of what follows.</p>
+<div class="plain"><div class="lbl">In plain words</div><p>A GPU is a chip with thousands of small workers that all follow the same instructions in lock-step groups of 32. It is brilliant when all workers do similar things, and especially when they read neighbouring memory addresses together. Our job, SpMM, does very little arithmetic per number it reads, so the real speed limit is how quickly the chip can fetch numbers from its main memory. Everything we tune is about fetching less, fetching in bigger neat chunks, and keeping many fetches going at once.</p></div>
+<div class="toc"><strong>On this page</strong><ol>
+<li><a href="#cpugpu">CPU versus GPU</a></li>
+<li><a href="#threads">Threads, warps, blocks and the grid</a></li>
+<li><a href="#simt">SIMT and divergence</a></li>
+<li><a href="#mem">The memory hierarchy</a></li>
+<li><a href="#hw">The GPUs in this project</a></li>
+<li><a href="#latency">Latency, bandwidth and keeping many loads in flight</a></li>
+<li><a href="#coalesce">Coalescing (with a widget)</a></li>
+<li><a href="#occ">Occupancy</a></li>
+<li><a href="#roof">The roofline model (with a widget)</a></li>
+</ol></div>
+
+<h2 id="cpugpu">CPU versus GPU</h2>
+<p>Every program runs on a <strong>processor</strong>. A <a class="term" href="glossary.html#term-cpu">CPU</a> (central processing unit) has a few very capable cores. Each core is built to run one stream of instructions as fast as possible, with clever tricks for guessing what comes next. Our CPU in this project, an AMD EPYC 9115, has 16 of them <span class="src">report §4</span>.</p>
+<p>A <a class="term" href="glossary.html#term-gpu">GPU</a> (graphics processing unit) makes the opposite trade. It has many more, much simpler execution units. Each one is slow and not clever, but there are so many that the total throughput is huge, provided the job can be cut into thousands of similar pieces. Our main GPU, an RTX 5060 Ti, has 36 groups of such units, called streaming multiprocessors <span class="src">report §4</span>.</p>
+<p>An analogy. A CPU is a small kitchen with a few master chefs: each can cook any dish, quickly, and cope with a surprise. A GPU is a huge canteen line with a thousand cooks following the same recipe card in rows. If the order is "make a thousand identical sandwiches" the canteen wins by a mile. If the order is "make one elaborate dish with many decisions", the master chef wins.</p>
+<figure>
+<svg viewBox="0 0 800 300" role="img" aria-label="Two chip sketches. A CPU die with four large cores. A GPU die with six streaming multiprocessors, each filled with many small execution units.">
+<text x="200" y="26" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">CPU: a few big cores</text><text x="600" y="26" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">GPU: many small units, in groups (SMs)</text><rect x="40" y="42" width="320" height="220" rx="10" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="56" y="58" width="138" height="82" rx="8" style="fill:var(--c1);fill-opacity:0.25;stroke:var(--c1);stroke-width:2"/><text x="125" y="94" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">big core</text><text x="125" y="114" class="s-muted" font-size="12.5" text-anchor="middle">branch guessing</text><rect x="206" y="58" width="138" height="82" rx="8" style="fill:var(--c1);fill-opacity:0.25;stroke:var(--c1);stroke-width:2"/><text x="275" y="94" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">big core</text><text x="275" y="114" class="s-muted" font-size="12.5" text-anchor="middle">branch guessing</text><rect x="56" y="152" width="138" height="82" rx="8" style="fill:var(--c1);fill-opacity:0.25;stroke:var(--c1);stroke-width:2"/><text x="125" y="188" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">big core</text><text x="125" y="208" class="s-muted" font-size="12.5" text-anchor="middle">branch guessing</text><rect x="206" y="152" width="138" height="82" rx="8" style="fill:var(--c1);fill-opacity:0.25;stroke:var(--c1);stroke-width:2"/><text x="275" y="188" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">big core</text><text x="275" y="208" class="s-muted" font-size="12.5" text-anchor="middle">branch guessing</text><rect x="420" y="42" width="360" height="220" rx="10" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="432" y="54" width="106" height="94" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5"/><rect x="440" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="440" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="440" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="440" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><text x="485" y="137" class="s-muted" font-size="12.5" text-anchor="middle">SM</text><rect x="548" y="54" width="106" height="94" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5"/><rect x="556" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="556" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="556" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="556" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><text x="601" y="137" class="s-muted" font-size="12.5" text-anchor="middle">SM</text><rect x="664" y="54" width="106" height="94" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5"/><rect x="672" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="64" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="672" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="78" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="672" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="92" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="672" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="106" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><text x="717" y="137" class="s-muted" font-size="12.5" text-anchor="middle">SM</text><rect x="432" y="158" width="106" height="94" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5"/><rect x="440" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="440" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="440" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="440" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="458" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="476" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="494" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="512" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><text x="485" y="241" class="s-muted" font-size="12.5" text-anchor="middle">SM</text><rect x="548" y="158" width="106" height="94" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5"/><rect x="556" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="556" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="556" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="556" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="574" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="592" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="610" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="628" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><text x="601" y="241" class="s-muted" font-size="12.5" text-anchor="middle">SM</text><rect x="664" y="158" width="106" height="94" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5"/><rect x="672" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="168" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="672" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="182" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="672" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="196" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="672" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="690" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="708" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="726" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><rect x="744" y="210" width="13" height="9" rx="1.5" style="fill:var(--c2);fill-opacity:.55"/><text x="717" y="241" class="s-muted" font-size="12.5" text-anchor="middle">SM</text><text x="200" y="288" class="s-muted" font-size="14" text-anchor="middle">Each core is fast and clever on its own.</text><text x="600" y="288" class="s-muted" font-size="14" text-anchor="middle">Each unit is simple, but there are very many.</text>
+</svg>
+<figcaption>Illustration only: the counts of cores and units drawn are not real. Our CPU has 16 cores and our main GPU has 36 SMs <span class="src">report §4</span>.</figcaption>
+</figure>
+<p>SpMM is a good fit for the canteen. Every output row is independent, and each row repeats the same recipe: fetch a row of B, scale it, add it up. The difficulty is not the recipe but the shopping: moving the ingredients.</p>
+
+<h2 id="threads">Threads, warps, blocks and the grid</h2>
+<p>A program for a GPU is called a <strong>kernel</strong>. It is written as the instructions for <em>one</em> <a class="term" href="glossary.html#term-thread">thread</a>, and then the GPU runs thousands of copies at once, each knowing its own number so it can pick its own piece of the data. These copies are organised in layers <span class="src">paper §II-A</span>:</p>
+<ul>
+<li>A <strong>thread</strong> is one copy of the kernel. It has its own private variables, called <a class="term" href="glossary.html#term-register">registers</a>.</li>
+<li>A <a class="term" href="glossary.html#term-warp">warp</a> is a bundle of 32 threads that the hardware runs together, in lock-step. Within a warp the individual threads are called <strong>lanes</strong>, numbered 0 to 31. A warp is the unit of work the hardware actually schedules.</li>
+<li>A <a class="term" href="glossary.html#term-block">block</a> (thread block) is a group of warps that the programmer defines. All the threads of a block run on the same SM, and they can share a small fast memory, and can synchronise with each other.</li>
+<li>The <strong>grid</strong> is all the blocks of one kernel launch. Blocks are independent of each other and are handed out to whichever <a class="term" href="glossary.html#term-sm">streaming multiprocessor (SM)</a> is free. An SM is one of the GPU's big compute units. The 5060 Ti has 36, the 4060 Ti 34 and the RTX PRO 6000 Max-Q 188 <span class="src">report §4</span>.</li>
+</ul>
+<figure>
+<svg viewBox="0 0 800 270" role="img" aria-label="Diagram of the thread hierarchy: a grid of blocks, one block made of warps, one warp made of 32 lanes.">
+<text x="20" y="24" class="s-ink" font-size="15" font-weight="700">Grid (one kernel launch)</text>
+<g>
+<rect x="20" y="40" width="200" height="200" rx="8" class="s-surface" style="stroke:var(--line)"/>
+<g class="s-acc-soft" style="stroke:var(--accent)">
+<rect x="34" y="54" width="52" height="52" rx="4"/><rect x="94" y="54" width="52" height="52" rx="4"/><rect x="154" y="54" width="52" height="52" rx="4"/>
+<rect x="34" y="114" width="52" height="52" rx="4"/><rect x="94" y="114" width="52" height="52" rx="4"/><rect x="154" y="114" width="52" height="52" rx="4"/>
+<rect x="34" y="174" width="52" height="52" rx="4"/><rect x="94" y="174" width="52" height="52" rx="4"/><rect x="154" y="174" width="52" height="52" rx="4"/>
+</g>
+<text x="120" y="258" class="s-muted" font-size="13" text-anchor="middle">blocks, each sent to some SM</text>
+</g>
+<path d="M120 170 L310 100" style="stroke:var(--muted);stroke-dasharray:4 4;fill:none"/>
+<text x="260" y="24" class="s-ink" font-size="15" font-weight="700">One block</text>
+<rect x="260" y="40" width="210" height="200" rx="8" class="s-surface" style="stroke:var(--line)"/>
+<g class="s-acc-soft" style="stroke:var(--accent)">
+<rect x="274" y="54" width="182" height="34" rx="4"/><rect x="274" y="96" width="182" height="34" rx="4"/><rect x="274" y="138" width="182" height="34" rx="4"/><rect x="274" y="180" width="182" height="34" rx="4"/>
+</g>
+<g class="s-ink" font-size="13" font-weight="600"><text x="290" y="76">warp 0</text><text x="290" y="118">warp 1</text><text x="290" y="160">warp 2</text><text x="290" y="202">warp 3</text></g>
+<text x="365" y="258" class="s-muted" font-size="13" text-anchor="middle">warps (4 shown; a block can have more)</text>
+<path d="M456 71 L520 71" style="stroke:var(--muted);stroke-dasharray:4 4;fill:none"/>
+<text x="510" y="24" class="s-ink" font-size="15" font-weight="700">One warp = 32 lanes</text>
+<rect x="510" y="40" width="270" height="140" rx="8" class="s-surface" style="stroke:var(--line)"/>
+<g class="s-c1" id="lanes"></g>
+<text x="645" y="205" class="s-muted" font-size="13" text-anchor="middle">lanes 0..31 run the same instruction together</text>
+<text x="645" y="224" class="s-muted" font-size="13" text-anchor="middle">at the same moment</text>
+</svg>
+<figcaption>Layers of a GPU program. The grid, block and warp sizes in the drawing are schematic. What is fixed by the hardware is the warp of 32 lanes <span class="src">paper §II-A</span>.</figcaption>
+</figure>
+<p>In the GE-SpMM design, one warp is responsible for one output row of C (or a slice of it). The 32 lanes of that warp split the N output columns between them, so lane t handles column t, and the same lane might also handle column t + 32 and so on. That mapping ("warp per row") is what page 4 describes.</p>
+<figure>
+<svg viewBox="0 0 800 370" role="img" aria-label="Block diagram of one streaming multiprocessor with warp schedulers on top, many execution units on the left, a register file on the right and shared memory plus L1 cache at the bottom.">
+<rect x="20" y="20" width="760" height="330" rx="12" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="400" y="44" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">One streaming multiprocessor (SM), schematic</text><rect x="40" y="62" width="720" height="70" rx="8" style="fill:var(--c4);fill-opacity:0.2;stroke:var(--c4);stroke-width:2"/><text x="400" y="86" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Warp schedulers</text><text x="400" y="108" class="s-muted" font-size="13" text-anchor="middle">each clock, pick a warp that is ready and issue its next instruction</text><rect x="60" y="142" width="120" height="24" rx="5" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1"/><text x="120" y="159" class="s-body" font-size="12.5" text-anchor="middle">warp A</text><rect x="196" y="142" width="120" height="24" rx="5" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1"/><text x="256" y="159" class="s-body" font-size="12.5" text-anchor="middle">warp B</text><rect x="332" y="142" width="120" height="24" rx="5" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1"/><text x="392" y="159" class="s-body" font-size="12.5" text-anchor="middle">warp C</text><rect x="468" y="142" width="120" height="24" rx="5" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1"/><text x="528" y="159" class="s-body" font-size="12.5" text-anchor="middle">warp D</text><rect x="604" y="142" width="120" height="24" rx="5" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1"/><text x="664" y="159" class="s-body" font-size="12.5" text-anchor="middle">warp E</text><rect x="40" y="178" width="440" height="110" rx="8" style="fill:var(--c2);fill-opacity:0.15;stroke:var(--c2);stroke-width:2"/><text x="260" y="200" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Execution units (the lanes)</text><rect x="58" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="92" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="126" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="160" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="194" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="228" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="262" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="296" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="330" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="364" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="398" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="432" y="214" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="58" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="92" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="126" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="160" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="194" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="228" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="262" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="296" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="330" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="364" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="398" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="432" y="238" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="58" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="92" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="126" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="160" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="194" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="228" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="262" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="296" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="330" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="364" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="398" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="432" y="262" width="26" height="16" rx="3" style="fill:var(--c2);fill-opacity:.5"/><rect x="500" y="178" width="260" height="110" rx="8" style="fill:var(--c1);fill-opacity:0.15;stroke:var(--c1);stroke-width:2"/><text x="630" y="200" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Register file</text><text x="630" y="226" class="s-muted" font-size="13" text-anchor="middle">private variables of every</text><text x="630" y="244" class="s-muted" font-size="13" text-anchor="middle">resident thread, shared out</text><text x="630" y="262" class="s-muted" font-size="13" text-anchor="middle">from one fixed pool</text><rect x="40" y="298" width="720" height="44" rx="8" style="fill:var(--c3);fill-opacity:0.18;stroke:var(--c3);stroke-width:2"/><text x="400" y="326" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">Shared memory and L1 cache (fast scratchpad and automatic cache)</text>
+</svg>
+<figcaption>Illustration: the parts of an SM that the rest of this page talks about. The registers and shared memory are split between all resident warps, which is why bigger threads mean fewer warps (see Occupancy). Unit counts are not drawn to scale.</figcaption>
+</figure>
+
+<h2 id="simt">SIMT and divergence</h2>
+<p>The 32 lanes of a warp execute <strong>one instruction at a time, together</strong>. The name is <a class="term" href="glossary.html#term-simt">SIMT</a>, single instruction, multiple threads <span class="src">paper §II-A</span>. If the instruction is "add these two numbers", every lane adds its own two numbers at once. That is cheap and fast.</p>
+<p>Trouble starts when lanes want to do different things. Suppose the code says "if my column number is less than N, do the work". Lanes whose column is past the end of the matrix have nothing to do. They cannot skip ahead: the warp still marches through the instruction, and those lanes just sit idle (they are "masked off"). When a warp has to run both sides of a branch because some lanes went one way and some the other, that is called <strong>divergence</strong>, and the warp takes the time of both paths.</p>
+<figure>
+<svg viewBox="0 0 800 260" role="img" aria-label="Two rows of eight lane boxes. In step 1, lanes 0 to 4 do work and lanes 5 to 7 are idle. In step 2 the roles swap. The warp needs both steps.">
+<text x="400" y="26" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">One warp, shown with 8 of its 32 lanes</text><text x="150" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 0</text><text x="210" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 1</text><text x="270" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 2</text><text x="330" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 3</text><text x="390" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 4</text><text x="450" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 5</text><text x="510" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 6</text><text x="570" y="52" class="s-muted" font-size="12.5" text-anchor="middle">lane 7</text><text x="30" y="92" class="s-ink" font-size="14" text-anchor="start" font-weight="700">Step 1</text><text x="30" y="112" class="s-muted" font-size="12.5" text-anchor="start">if side</text><text x="30" y="162" class="s-ink" font-size="14" text-anchor="start" font-weight="700">Step 2</text><text x="30" y="182" class="s-muted" font-size="12.5" text-anchor="start">else side</text><rect x="124" y="66" width="52" height="56" rx="6" style="fill:var(--c2);fill-opacity:0.4;stroke:var(--c2);stroke-width:2"/><text x="150" y="100" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="124" y="136" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="150" y="170" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="184" y="66" width="52" height="56" rx="6" style="fill:var(--c2);fill-opacity:0.4;stroke:var(--c2);stroke-width:2"/><text x="210" y="100" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="184" y="136" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="210" y="170" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="244" y="66" width="52" height="56" rx="6" style="fill:var(--c2);fill-opacity:0.4;stroke:var(--c2);stroke-width:2"/><text x="270" y="100" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="244" y="136" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="270" y="170" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="304" y="66" width="52" height="56" rx="6" style="fill:var(--c2);fill-opacity:0.4;stroke:var(--c2);stroke-width:2"/><text x="330" y="100" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="304" y="136" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="330" y="170" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="364" y="66" width="52" height="56" rx="6" style="fill:var(--c2);fill-opacity:0.4;stroke:var(--c2);stroke-width:2"/><text x="390" y="100" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="364" y="136" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="390" y="170" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="424" y="66" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="450" y="100" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="424" y="136" width="52" height="56" rx="6" style="fill:var(--c1);fill-opacity:0.4;stroke:var(--c1);stroke-width:2"/><text x="450" y="170" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="484" y="66" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="510" y="100" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="484" y="136" width="52" height="56" rx="6" style="fill:var(--c1);fill-opacity:0.4;stroke:var(--c1);stroke-width:2"/><text x="510" y="170" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><rect x="544" y="66" width="52" height="56" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="570" y="100" class="s-muted" font-size="13" text-anchor="middle">idle</text><rect x="544" y="136" width="52" height="56" rx="6" style="fill:var(--c1);fill-opacity:0.4;stroke:var(--c1);stroke-width:2"/><text x="570" y="170" class="s-ink" font-size="13" text-anchor="middle" font-weight="700">work</text><text x="400" y="226" class="s-body" font-size="14" text-anchor="middle">Same instruction for the whole warp, so the two sides run one after the other.</text><text x="400" y="246" class="s-muted" font-size="14" text-anchor="middle">In each step some lanes only wait.</text>
+</svg>
+<figcaption>Illustration: warp divergence. A warp cannot run two branches at once, so it runs both in turn with some lanes masked off, and the time is the sum of both sides.</figcaption>
+</figure>
+<p>This is not a hypothetical for us. At small feature width N, a warp of 32 lanes covering 32 columns may be given only 16 columns of real work, so half of its lanes have no column at all <span class="src">report §2</span>. One of our kernel options (sub-warp rows, page 5) exists to put two or four short rows into one warp so the idle lanes do useful work.</p>
+
+<h2 id="mem">The memory hierarchy</h2>
+<p>Data lives in several places, each trading size against speed. Moving from the thread outward, memory gets bigger and slower:</p>
+<figure>
+<svg viewBox="0 0 800 330" role="img" aria-label="Memory hierarchy from registers (smallest, fastest) through shared memory and L1 cache, L2 cache, to DRAM (largest, slowest).">
+<g font-size="15">
+<rect x="130" y="20" width="540" height="48" rx="8" class="s-acc-soft" style="stroke:var(--accent)"/>
+<text x="400" y="42" class="s-ink" text-anchor="middle" font-weight="700">Registers</text><text x="400" y="60" class="s-muted" text-anchor="middle" font-size="13">private to each thread; fastest; very few</text>
+<rect x="100" y="76" width="600" height="48" rx="8" class="s-acc-soft" style="stroke:var(--accent)"/>
+<text x="400" y="98" class="s-ink" text-anchor="middle" font-weight="700">Shared memory and L1 cache</text><text x="400" y="116" class="s-muted" text-anchor="middle" font-size="13">on each SM; shared memory is shared by one block and managed by the program</text>
+<rect x="70" y="132" width="660" height="48" rx="8" class="s-acc-soft" style="stroke:var(--accent)"/>
+<text x="400" y="154" class="s-ink" text-anchor="middle" font-weight="700">L2 cache</text><text x="400" y="172" class="s-muted" text-anchor="middle" font-size="13">one cache shared by all SMs; 32 MB on the RTX 5060 Ti</text>
+<rect x="40" y="188" width="720" height="48" rx="8" class="s-surface" style="stroke:var(--muted)"/>
+<text x="400" y="210" class="s-ink" text-anchor="middle" font-weight="700">DRAM (global memory)</text><text x="400" y="228" class="s-muted" text-anchor="middle" font-size="13">gigabytes; 448 GB/s on paper, 427 GB/s measured for reads on the 5060 Ti</text>
+</g>
+<text x="20" y="274" class="s-muted" font-size="13">Top to bottom: capacity grows, each access gets slower, and many more threads compete for it.</text>
+<text x="20" y="294" class="s-muted" font-size="13">Sizes of registers, shared memory and L1 vary by GPU generation, so none are drawn to scale.</text>
+</svg>
+<figcaption>The levels a load can be served from. The 32 MB L2 and the two bandwidth figures are from <span class="src">report §4</span>.</figcaption>
+</figure>
+<ul>
+<li><strong>Registers</strong> hold each thread's private variables, like the running sum in SpMM. They are the fastest storage, and each SM has a fixed pool that its threads share.</li>
+<li><a class="term" href="glossary.html#term-shared-memory">Shared memory</a> is a small, fast scratchpad on the SM. Each block owns some <span class="src">paper §II-A</span>. The program decides what to put in it, which makes it useful for data several threads will reuse. GE-SpMM's first trick (page 4) is to park a piece of the sparse row there.</li>
+<li>The <strong>L1 cache</strong> is a small automatic cache on the SM. The hardware keeps recently used data there, without the program asking.</li>
+<li>The <a class="term" href="glossary.html#term-l2-cache">L2 cache</a> is a larger automatic cache shared by all SMs. On our main GPU it is 32 MB <span class="src">report §4</span>. If a number is still in L2 when it is needed again, it need not be fetched from main memory.</li>
+<li><a class="term" href="glossary.html#term-dram">DRAM</a> (the card's main memory, also called global memory) holds everything: the matrices A, B and C. It is by far the slowest level per access, and its transfer rate is the ceiling for a memory-bound kernel.</li>
+</ul>
+<p>A <strong>cache</strong> automatically keeps copies of recently touched data close by, hoping it will be needed again. For SpMM the hope is realistic: many nonzeros in different rows point to the same row of B, and if that row is still in cache the second visit is cheap. How well that works depends on how big the cache is compared with B. In our tests, DRAM reads are 1.50 times the minimum possible when a column slice of B fits in L2, and 3.69 times when it does not <span class="src">report §5</span>.</p>
+
+<h2 id="hw">The GPUs in this project</h2>
+<div class="tbl-wrap"><table>
+<caption>GPUs used (from the report's setup section). Architecture names are from the report's Figure 3. "Read BW" is what our STREAM-style read-only kernel measured, not the spec. A dash means the report does not give the value.</caption>
+<thead><tr><th>GPU</th><th>Architecture</th><th class="n">SMs</th><th class="n">L2 cache</th><th class="n">Read BW (GB/s)</th></tr></thead>
+<tbody>
+<tr><td>Quadro P4000</td><td>Pascal</td><td class="n">-</td><td class="n">2 MB</td><td class="n">-</td></tr>
+<tr><td>RTX 2080 Super</td><td>Turing</td><td class="n">-</td><td class="n">4 MB</td><td class="n">-</td></tr>
+<tr><td>RTX A4000</td><td>Ampere</td><td class="n">-</td><td class="n">4 MB</td><td class="n">-</td></tr>
+<tr><td>RTX 4060 Ti</td><td>Ada</td><td class="n">34</td><td class="n">32 MB</td><td class="n">274</td></tr>
+<tr><td><strong>RTX 5060 Ti (main)</strong></td><td>Blackwell</td><td class="n">36</td><td class="n">32 MB</td><td class="n">427 (spec 448)</td></tr>
+<tr><td>RTX PRO 6000 Max-Q</td><td>Blackwell</td><td class="n">188</td><td class="n">128 MB</td><td class="n">1636</td></tr>
+</tbody></table></div>
+<p>All numbers in this table: <span class="src">report §4</span>. The read bandwidths are our own measurement with a STREAM-style tool, and we use 427 GB/s, not the spec's 448, as the 5060 Ti's real ceiling. The paper's GPUs, for comparison, were a GTX 1080 Ti (28 SMs, 484 GB/s) and an RTX 2080 (46 SMs, 448 GB/s) <span class="src">paper §V-A</span>. Note how much the L2 cache grew between 2020 and our newest cards: from a few MB to 32 or 128 MB. Whether that changes which tricks work was one of the original questions of the project.</p>
+
+<h2 id="latency">Latency, bandwidth and keeping many loads in flight</h2>
+<p>Two different numbers describe a memory system, and they are easy to confuse.</p>
+<ul>
+<li><a class="term" href="glossary.html#term-latency">Latency</a> is how long <em>one</em> request takes from asking to receiving. For DRAM it is hundreds of clock cycles. (A well-known general figure, not something we measured.)</li>
+<li><strong>Bandwidth</strong> is how many bytes per second can flow once the pipes are full, for example 427 GB/s.</li>
+</ul>
+<p>Analogy: a motorway between a warehouse and a shop. Latency is the time one lorry takes to drive the whole road. Bandwidth is how many lorries per hour arrive. If you send one lorry and wait for it to return before sending the next, the road is nearly empty and you get a trickle even though the road could carry a flood. To use the full bandwidth you must have many lorries on the road at once.</p>
+<p>The same rule, stated for chips: the bytes that must be in flight to saturate memory equal the bandwidth times the latency. A GPU therefore needs a very large number of outstanding loads. It gets them in two ways:</p>
+<ol>
+<li><strong>Many warps.</strong> While one warp waits for its data, the SM switches to another warp that is ready. The paper makes the same point: a GPU relies on massive parallelism to hide stalls, mostly memory-load latency <span class="src">paper §III-C</span>.</li>
+<li><strong>Many independent loads per warp.</strong> If one thread issues several loads whose addresses do not depend on each other, the hardware can have all of them travelling at once. This is called instruction-level parallelism, or <a class="term" href="glossary.html#term-mlp">memory-level parallelism</a> when the instructions are loads. The paper credits its CWM technique with exactly this: the independent loads of B for two columns can be served at the same time <span class="src">paper §III-C</span>.</li>
+</ol>
+<figure>
+<svg viewBox="0 0 800 210" role="img" aria-label="Schematic timeline: four loads issued one after another, each waiting for the previous (long total), versus four loads issued back to back and overlapping (short total).">
+<text x="20" y="26" class="s-ink" font-size="15" font-weight="700">One load at a time (each waits for the one before)</text>
+<rect x="20" y="36" width="180" height="20" rx="3" class="tl-bar"/><rect x="200" y="36" width="180" height="20" rx="3" class="tl-bar2"/><rect x="380" y="36" width="180" height="20" rx="3" class="tl-bar"/><rect x="560" y="36" width="180" height="20" rx="3" class="tl-bar2"/>
+<text x="750" y="52" class="s-muted" font-size="13" text-anchor="end">total: 4 waits</text>
+<text x="20" y="104" class="s-ink" font-size="15" font-weight="700">Four loads in flight together</text>
+<rect x="20" y="114" width="180" height="20" rx="3" class="tl-bar"/><rect x="40" y="138" width="180" height="20" rx="3" class="tl-bar2"/><rect x="60" y="162" width="180" height="20" rx="3" class="tl-bar"/><rect x="80" y="186" width="180" height="20" rx="3" class="tl-bar2"/>
+<text x="280" y="152" class="s-muted" font-size="13">total: about 1 wait plus small gaps</text>
+</svg>
+<figcaption>Schematic only, not measured. Each bar is one memory request's waiting time. The second timeline is the idea that page 8 shows to be the heart of the Blackwell compiler finding: the authors' kernel had one B load in flight per warp on the 5060 Ti <span class="src">report §5</span>.</figcaption>
+</figure>
+<figure>
+<svg viewBox="0 0 800 325" role="img" aria-label="Two timelines. With one warp, short compute bars are separated by long waits. With four warps, the compute bars of different warps are staggered so that one is always computing while the others wait.">
+<text x="20" y="26" class="s-ink" font-size="15" text-anchor="start" font-weight="700">An SM with one warp</text><rect x="20" y="38" width="40" height="28" rx="3" style="fill:var(--c1);fill-opacity:0.45;stroke:var(--c1);stroke-width:1.5"/><rect x="60" y="38" width="160" height="28" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="220" y="38" width="40" height="28" rx="3" style="fill:var(--c1);fill-opacity:0.45;stroke:var(--c1);stroke-width:1.5"/><rect x="260" y="38" width="160" height="28" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="420" y="38" width="40" height="28" rx="3" style="fill:var(--c1);fill-opacity:0.45;stroke:var(--c1);stroke-width:1.5"/><rect x="460" y="38" width="160" height="28" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="20" y="86" class="s-muted" font-size="13" text-anchor="start">blue: the warp computes.  Grey: the SM waits for memory and has nothing else to run.</text><text x="20" y="130" class="s-ink" font-size="15" text-anchor="start" font-weight="700">An SM with four warps</text><text x="20" y="161" class="s-muted" font-size="12.5" text-anchor="start">warp 1</text><rect x="80" y="142" width="40" height="24" rx="3" style="fill:var(--c1);fill-opacity:0.5;stroke:var(--c1);stroke-width:1.5"/><rect x="120" y="142" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="280" y="142" width="40" height="24" rx="3" style="fill:var(--c1);fill-opacity:0.5;stroke:var(--c1);stroke-width:1.5"/><rect x="320" y="142" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="480" y="142" width="40" height="24" rx="3" style="fill:var(--c1);fill-opacity:0.5;stroke:var(--c1);stroke-width:1.5"/><rect x="520" y="142" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="20" y="191" class="s-muted" font-size="12.5" text-anchor="start">warp 2</text><rect x="120" y="172" width="40" height="24" rx="3" style="fill:var(--c2);fill-opacity:0.5;stroke:var(--c2);stroke-width:1.5"/><rect x="160" y="172" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="320" y="172" width="40" height="24" rx="3" style="fill:var(--c2);fill-opacity:0.5;stroke:var(--c2);stroke-width:1.5"/><rect x="360" y="172" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="520" y="172" width="40" height="24" rx="3" style="fill:var(--c2);fill-opacity:0.5;stroke:var(--c2);stroke-width:1.5"/><rect x="560" y="172" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="20" y="221" class="s-muted" font-size="12.5" text-anchor="start">warp 3</text><rect x="160" y="202" width="40" height="24" rx="3" style="fill:var(--c3);fill-opacity:0.5;stroke:var(--c3);stroke-width:1.5"/><rect x="200" y="202" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="360" y="202" width="40" height="24" rx="3" style="fill:var(--c3);fill-opacity:0.5;stroke:var(--c3);stroke-width:1.5"/><rect x="400" y="202" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="560" y="202" width="40" height="24" rx="3" style="fill:var(--c3);fill-opacity:0.5;stroke:var(--c3);stroke-width:1.5"/><rect x="600" y="202" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="20" y="251" class="s-muted" font-size="12.5" text-anchor="start">warp 4</text><rect x="200" y="232" width="40" height="24" rx="3" style="fill:var(--c4);fill-opacity:0.5;stroke:var(--c4);stroke-width:1.5"/><rect x="240" y="232" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="400" y="232" width="40" height="24" rx="3" style="fill:var(--c4);fill-opacity:0.5;stroke:var(--c4);stroke-width:1.5"/><rect x="440" y="232" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><rect x="600" y="232" width="40" height="24" rx="3" style="fill:var(--c4);fill-opacity:0.5;stroke:var(--c4);stroke-width:1.5"/><rect x="640" y="232" width="120" height="24" rx="3" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="20" y="292" class="s-muted" font-size="13" text-anchor="start">While one warp waits, another computes, so the compute units are rarely idle.</text><text x="20" y="312" class="s-muted" font-size="13" text-anchor="start">Time runs left to right.</text>
+</svg>
+<figcaption>Illustration, not measured: latency hiding with many resident warps. This is the first of the two ways, listed above, that a GPU keeps memory busy.</figcaption>
+</figure>
+
+<h2 id="coalesce">Coalescing</h2>
+<p>When a warp executes a load instruction, each of its 32 lanes supplies an address. The memory system does not fetch four bytes per lane separately. It fetches memory in fixed-size chunks, and the paper counts them as <strong>32-byte transactions</strong> <span class="src">paper §I</span>. The hardware looks at all 32 addresses and merges those that fall in the same chunk. If the 32 lanes of a warp read 32 neighbouring floats (128 bytes in a row, aligned), the whole load takes 4 chunks and every byte fetched is used. If they read scattered addresses, the same load may need up to 32 chunks, and most of each chunk is wasted. Making neighbouring lanes read neighbouring addresses is called <a class="term" href="glossary.html#term-coalescing">coalescing</a>, and the paper recommends it as the standard rule <span class="src">paper §II-A</span>.</p>
+<p>The paper measures this effect on synthetic random matrices (N = 512) with and without its first trick: the number of 32-byte load transactions falls from 5.36e8 to 2.18e8 on a 65K-row, 650K-nonzero test matrix, and the "load efficiency" (useful bytes over fetched bytes) rises from 68.95% to 92.40% <span class="src">paper Table V</span>.</p>
+<div class="widget">
+<div class="wtitle">32 lanes, one load: how many 32-byte chunks?</div>
+<p style="margin:0 0 6px;font-size:15px">Each blue dot is a lane. Each orange line goes to the 4-byte float that lane reads. The strip below is 256 floats of memory cut into 32-byte chunks (8 floats each). Chunks that must be fetched are shaded.</p>
+<div class="controls"><label for="co-mode">Access pattern:</label>
+<select id="co-mode"><option value="1">Contiguous (stride 1)</option><option value="2">Stride 2</option><option value="4">Stride 4</option><option value="8">Stride 8</option><option value="rand">Random scatter</option><option value="same">All lanes read the same float</option></select>
+<label for="co-off">Start offset (floats):</label><input type="range" id="co-off" min="0" max="7" value="0"><span id="co-offv" class="readout" style="margin:0;padding:2px 8px">0</span>
+<button type="button" id="co-shuf">Reshuffle random</button></div>
+<svg id="co-svg" viewBox="0 0 800 210" role="img" aria-label="32 lanes at the top each point to a float in a strip of memory divided into 32-byte chunks; touched chunks are shaded."></svg>
+<div class="readout" id="co-out"></div>
+</div>
+<p>Why this matters for SpMM: to compute row i, the lanes of a warp read the same row of B at neighbouring columns, which is a naturally contiguous pattern. So the B loads are coalesced. The sparse arrays are the problem. In the plain kernel, all 32 lanes need the <em>same</em> nonzero's column index and value at the same moment, so they all point at one address (the last option in the widget): one chunk fetched, 4 useful bytes in it, and the same chunk fetched again for the next nonzero. The paper calls this a broadcast-like pattern that issues too many transactions <span class="src">paper §III-B</span>. Fixing that is the whole idea of Coalesced Row Caching on page 4.</p>
+
+<h2 id="occ">Occupancy</h2>
+<p>An SM can keep only a limited number of warps resident at once, because they share its registers and shared memory. <a class="term" href="glossary.html#term-occupancy">Occupancy</a> is the fraction of that limit that is actually used: the ratio of average active warps to the maximum an SM supports <span class="src">paper §V-B</span>. Higher occupancy gives the SM more warps to switch between while others wait for memory, which helps hide latency.</p>
+<p>The catch is that anything that makes each thread bigger, for example holding more running sums in registers, lowers the number of warps that fit. In the paper's measurement on a test matrix at N = 512, achieved occupancy was 0.78 without coarse-grained merging, 0.78 for coarsening factor 2, and 0.75 for factors 4 and 8 <span class="src">paper Table VI</span>. Occupancy is a means, not a goal: it is one of several trade-offs, and page 4 returns to it.</p>
+
+<h2 id="roof">The roofline model</h2>
+<p>How fast can a kernel possibly go? Two ceilings apply, and the lower one wins:</p>
+<ul>
+<li>the <strong>compute ceiling</strong>: the chip's peak rate of arithmetic, in <a class="term" href="glossary.html#term-flop">flops</a> per second;</li>
+<li>the <strong>memory ceiling</strong>: how many bytes per second main memory delivers, multiplied by how many flops the kernel does per byte it fetches.</li>
+</ul>
+<p>The second factor, flops per byte of main-memory traffic, is the kernel's <a class="term" href="glossary.html#term-arithmetic-intensity">arithmetic intensity</a>. The roofline model of Williams, Waterman and Patterson plots attainable flops/s against intensity. It looks like a roof: a slope on the left where memory limits you, and a flat top on the right where compute limits you. The intensity where the slope meets the flat top is the <a class="term" href="glossary.html#term-roofline">ridge point</a>, equal to peak flops divided by peak bandwidth. Left of the ridge a kernel is <a class="term" href="glossary.html#term-memory-bound">memory-bound</a>; right of it, compute-bound.</p>
+<h3>Where SpMM sits</h3>
+<p>Count the bytes. For one nonzero, a kernel reads a column index (4 bytes), a value (4 bytes) and N floats of B (4N bytes), and does 2N flops. If every one of those bytes came from DRAM with no reuse, intensity would be 2N / (4N + 8), which is below 0.5 flop per byte for every N (my arithmetic, assuming 4-byte floats and indices). Caches help, because many nonzeros reuse the same B row, so the measured numbers are higher: the median intensity over our profiled calls is 1.22 flops per DRAM byte, and the best profiled call reaches 423 GB/s of the 427 GB/s achievable <span class="src">report §2</span>. That is 99% of the memory ceiling, so there is almost no bandwidth left to win in the best calls. The remaining gains come from cutting bytes (reuse, half precision), from getting more calls close to the ceiling (load balance, overlapped loads), and from not wasting transactions (coalescing).</p>
+<p>At 1.22 flops per byte, the memory ceiling is 1.22 &times; 427, about 520 GFLOP/s (my arithmetic from those two report numbers). The report's profile shows SpMM is memory-bound, which means it sits on the sloped part of the roof. For the GPU's compute roof we measured its FP32 peak with a microbenchmark of chained fused multiply-adds: 22.3 TFLOP/s, 95% of the theoretical 23.3 TFLOP/s (36 SMs × 128 lanes × 2 flops × the measured 2.53 GHz clock) <span class="src">D-221</span>. The GPU's ridge point is then about 52 flops per byte (22,265 / 427, my arithmetic), so SpMM's median of 1.22 sits more than 40 times left of the ridge. For the CPU we do have both numbers: an FMA peak of 3.62 TFLOP/s and a STREAM-triad bandwidth of 123.7 to 125.3 GB/s, a ridge point of 29 flops per byte <span class="src">report §4</span>.</p>
+<div class="widget">
+<div class="wtitle">Roofline: drag the marker along the intensity axis</div>
+<div class="controls"><label for="rf-mach">Machine:</label>
+<select id="rf-mach"><option value="gpu">RTX 5060 Ti (full roofline)</option><option value="cpu">EPYC 9115 CPU (full roofline)</option></select>
+<label for="rf-i">Intensity:</label><input type="range" id="rf-i" min="-100" max="300" value="9"></div>
+<svg id="rf-svg" viewBox="0 0 800 400" role="img" aria-label="Log-log roofline plot of attainable GFLOP per second against arithmetic intensity in flops per byte, with a draggable marker."></svg>
+<div class="readout" id="rf-out"></div>
+</div>
+<p>Slide the marker left of the ridge and you can see the lesson: performance rises in proportion to intensity, so the only ways to go faster are to move fewer bytes per flop or to move the bytes faster. That is why a lot of the later pages are about bytes: reusing B, halving it with fp16 or bf16, and not refetching it.</p>
+
+<section class="learn"><h2>Learn more</h2><ul>
+<li><a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">NVIDIA CUDA C++ Programming Guide</a> <span class="why">the official description of threads, warps, blocks and memory</span></li>
+<li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> <span class="why">coalescing and occupancy in detail</span></li>
+<li><a href="https://developer.nvidia.com/blog/how-access-global-memory-efficiently-cuda-c-kernels/">NVIDIA blog, How to Access Global Memory Efficiently</a> <span class="why">pictures of strided versus contiguous access</span></li>
+<li><a href="https://doi.org/10.1145/1498765.1498785">Williams, Waterman and Patterson, Roofline (CACM 2009)</a> <span class="why">the original roofline paper</span></li>
+<li><a href="https://docs.nvidia.com/nsight-compute/">Nsight Compute documentation</a> <span class="why">the profiler we used to see stalls and cache hit rates</span></li>
+<li><a href="https://www.cs.virginia.edu/stream/">STREAM benchmark</a> <span class="why">how the "real" memory bandwidth numbers are measured</span></li>
+</ul></section>
+<nav class="pager"></nav>
+</main></div>
+<script src="assets/site.js"></script>
+<script>
+(function () {
+  var NS = "http://www.w3.org/2000/svg";
+  function mk(svg, tag, attrs, txt) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (txt != null) e.textContent = txt; svg.appendChild(e); return e; }
+  function clear(svg) { while (svg.firstChild) svg.removeChild(svg.firstChild); }
+
+  // lanes in the hierarchy figure
+  (function () {
+    var g = document.getElementById("lanes");
+    for (var i = 0; i < 32; i++) {
+      var col = i % 8, row = Math.floor(i / 8);
+      mk(g, "rect", { x: 526 + col * 32, y: 54 + row * 31, width: 24, height: 24, rx: 4 });
+    }
+  })();
+
+  // ---- coalescing widget ----
+  var co = { svg: document.getElementById("co-svg"), seed: 7 };
+  function rng() { co.seed = (co.seed * 1664525 + 1013904223) % 4294967296; return co.seed / 4294967296; }
+  var randAddr = null;
+  function newRand() { randAddr = []; for (var i = 0; i < 32; i++) randAddr.push(Math.floor(rng() * 256)); }
+  newRand();
+  function coDraw() {
+    var mode = document.getElementById("co-mode").value, off = +document.getElementById("co-off").value;
+    document.getElementById("co-offv").textContent = String(off);
+    var addr = [], i;
+    for (i = 0; i < 32; i++) {
+      if (mode === "rand") addr.push(randAddr[i]);
+      else if (mode === "same") addr.push((100 + off) % 256);
+      else addr.push((off + i * (+mode)) % 256);
+    }
+    var sectors = {}, floats = {};
+    addr.forEach(function (a) { sectors[Math.floor(a / 8)] = true; floats[a] = true; });
+    var nsec = Object.keys(sectors).length, nfl = Object.keys(floats).length;
+    var svg = co.svg; clear(svg);
+    var X0 = 16, FW = 3, memY = 130, memH = 36;
+    for (var s = 0; s < 32; s++) mk(svg, "rect", { x: X0 + s * 24, y: memY, width: 24, height: memH, "class": "sec" + (sectors[s] ? " on" : "") });
+    for (i = 0; i < 32; i++) {
+      var lx = X0 + i * 24 + 12, tx = X0 + addr[i] * FW + 1.5;
+      mk(svg, "line", { x1: lx, y1: 36, x2: tx, y2: memY, "class": "ln" });
+    }
+    for (i = 0; i < 32; i++) mk(svg, "circle", { cx: X0 + i * 24 + 12, cy: 30, r: 7, "class": "lane" });
+    mk(svg, "text", { x: 16, y: 16, "class": "s-muted", "font-size": 13 }, "lanes 0 to 31");
+    mk(svg, "text", { x: 16, y: memY + memH + 22, "class": "s-muted", "font-size": 13 }, "memory: 256 floats = 32 chunks of 32 bytes (shaded chunks are fetched)");
+    mk(svg, "text", { x: 16, y: memY + memH + 44, "class": "s-muted", "font-size": 13 }, "float 0 on the left, float 255 on the right");
+    var fetched = nsec * 32, useful = nfl * 4;
+    var txt = "32-byte chunks fetched: " + nsec + "  (" + fetched + " bytes moved)\n" +
+      "distinct floats actually needed: " + nfl + "  (" + useful + " bytes)\n" +
+      "load efficiency (useful / fetched): " + Math.round(100 * useful / fetched) + "%";
+    if (mode === "same") txt += "\nAll lanes want one value: a single chunk, but only 4 of its 32 bytes are useful, and the next nonzero needs another trip.";
+    else if (mode === "1" && off === 0) txt += "\nBest case: 128 contiguous aligned bytes = 4 chunks, nothing wasted.";
+    else if (mode === "1") txt += "\nSame 128 bytes, but not aligned to a chunk boundary: one extra chunk.";
+    document.getElementById("co-out").textContent = txt;
+  }
+  document.getElementById("co-mode").addEventListener("change", coDraw);
+  document.getElementById("co-off").addEventListener("input", coDraw);
+  document.getElementById("co-shuf").addEventListener("click", function () { newRand(); document.getElementById("co-mode").value = "rand"; coDraw(); });
+  coDraw();
+
+  // ---- roofline widget ----
+  var rfS = document.getElementById("rf-svg"), rfSel = document.getElementById("rf-mach"), rfIn = document.getElementById("rf-i");
+  var CFG = {
+    gpu: { bw: 427, peak: 22265, ylo: 1, yhi: 5, ridge: 52, label: "RTX 5060 Ti: 427 GB/s measured read, FP32 peak 22.3 TFLOP/s measured" },
+    cpu: { bw: 3620 / 29, peak: 3620, ylo: 1, yhi: 4, ridge: 29, label: "EPYC 9115: FMA peak 3.62 TFLOP/s, ridge 29 flop/byte" }
+  };
+  var PX0 = 80, PX1 = 770, PY0 = 330, PY1 = 30; // x range, y bottom, y top
+  var logI = Math.log10(1.22);
+  function fx(lg) { return PX0 + (lg + 1) / 4 * (PX1 - PX0); }
+  function fy(lg, c) { return PY0 - (lg - c.ylo) / (c.yhi - c.ylo) * (PY0 - PY1); }
+  function rfDraw() {
+    var key = rfSel.value, c = CFG[key]; clear(rfS);
+    var lg = logI, I = Math.pow(10, lg), d, t;
+    for (d = -1; d <= 3; d++) { mk(rfS, "line", { x1: fx(d), y1: PY0, x2: fx(d), y2: PY1, "class": "rf-grid" }); mk(rfS, "text", { x: fx(d), y: PY0 + 20, "class": "s-muted", "font-size": 13, "text-anchor": "middle" }, String(Math.pow(10, d))); }
+    for (d = c.ylo; d <= c.yhi; d++) { mk(rfS, "line", { x1: PX0, y1: fy(d, c), x2: PX1, y2: fy(d, c), "class": "rf-grid" }); mk(rfS, "text", { x: PX0 - 8, y: fy(d, c) + 4, "class": "s-muted", "font-size": 13, "text-anchor": "end" }, d < 3 ? String(Math.pow(10, d)) : (Math.pow(10, d) / 1000) + "k"); }
+    mk(rfS, "line", { x1: PX0, y1: PY0, x2: PX1, y2: PY0, "class": "rf-axis" });
+    mk(rfS, "line", { x1: PX0, y1: PY0, x2: PX0, y2: PY1, "class": "rf-axis" });
+    mk(rfS, "text", { x: (PX0 + PX1) / 2, y: PY0 + 44, "class": "s-body", "font-size": 14, "text-anchor": "middle" }, "arithmetic intensity (flops per DRAM byte, log scale)");
+    mk(rfS, "text", { x: 18, y: (PY0 + PY1) / 2, "class": "s-body", "font-size": 14, "text-anchor": "middle", transform: "rotate(-90 18 " + ((PY0 + PY1) / 2) + ")" }, "attainable GFLOP/s (log)");
+    // roof polyline
+    var pts = [], steps = 80, k;
+    for (k = 0; k <= steps; k++) {
+      var l = -1 + 4 * k / steps, p = c.bw * Math.pow(10, l);
+      if (c.peak && p > c.peak) p = c.peak;
+      var ly = Math.log10(p);
+      if (ly > c.yhi) break;
+      pts.push(fx(l) + "," + fy(ly, c));
+    }
+    mk(rfS, "polyline", { points: pts.join(" "), "class": "rf-roof" });
+    if (c.peak) {
+      var rl = Math.log10(c.peak / c.bw);
+      mk(rfS, "line", { x1: fx(rl), y1: PY0, x2: fx(rl), y2: fy(Math.log10(c.peak), c), "class": "rf-ref" });
+      mk(rfS, "text", { x: fx(rl) - 6, y: PY0 - 8, "class": "s-good", "font-size": 13, "text-anchor": "end" }, "ridge: " + c.ridge + " flop/byte");
+      mk(rfS, "text", { x: PX1 - 4, y: fy(Math.log10(c.peak), c) - 8, "class": "s-muted", "font-size": 13, "text-anchor": "end" }, "compute roof " + c.peak + " GFLOP/s");
+    }
+    if (key === "gpu") {
+      var m = fx(logI);
+      mk(rfS, "line", { x1: m, y1: PY0, x2: m, y2: PY1 + 24, "class": "rf-ref" });
+      mk(rfS, "text", { x: fx(0.35), y: PY1 + 48, "class": "s-good", "font-size": 13 }, "SpMM median: 1.22 flop/byte");
+    }
+    mk(rfS, "text", { x: PX0 + 8, y: PY1 + 14, "class": "s-muted", "font-size": 13 }, c.label);
+    // marker
+    var perf = Math.min(c.peak || Infinity, c.bw * I), my = Math.log10(perf);
+    var mx = fx(lg);
+    var ym = my > c.yhi ? c.yhi : my;
+    var marker = mk(rfS, "circle", { cx: mx, cy: fy(ym, c), r: 11, "class": "rf-mark", tabindex: "0" });
+    var bound = c.peak ? (c.bw * I < c.peak ? "memory-bound (left of the ridge)" : "compute-bound (right of the ridge)") : "on the memory slope";
+    var txt = "intensity = " + I.toFixed(2) + " flop/byte\n";
+    txt += (c.peak ? "attainable = min(" + c.peak + ", " + c.bw.toFixed(0) + " x intensity) = " : "memory line = 427 x intensity = ") + perf.toFixed(0) + " GFLOP/s\n";
+    txt += bound;
+    if (key === "gpu") txt += "\nAt 1.22 flop/byte the memory line gives about 520 GFLOP/s (427 x 1.22). The ridge is 22265 / 427, about 52 flop/byte; the peak is our FMA microbenchmark at the measured 2.53 GHz clock.";
+    else txt += "\nCPU numbers are from the report's setup section; the bandwidth shown is 3620 / 29, about 125 GB/s (measured triad 123.7 to 125.3).";
+    document.getElementById("rf-out").textContent = txt;
+    rfIn.value = String(Math.round(lg * 100));
+    // drag
+    function pos(ev) {
+      var r = rfS.getBoundingClientRect(), x = (ev.clientX - r.left) / r.width * 800;
+      var l2 = (x - PX0) / (PX1 - PX0) * 4 - 1; logI = Math.max(-1, Math.min(3, l2)); rfDraw();
+    }
+    marker.addEventListener("pointerdown", function (ev) {
+      ev.preventDefault();
+      var mv = function (e) { pos(e); }, up = function () { window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up); };
+      window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up);
+    });
+    marker.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowRight") { logI = Math.min(3, logI + 0.05); rfDraw(); }
+      if (ev.key === "ArrowLeft") { logI = Math.max(-1, logI - 0.05); rfDraw(); }
+    });
+  }
+  rfIn.min = "-100"; rfIn.max = "300";
+  rfIn.addEventListener("input", function () { logI = (+rfIn.value) / 100; rfDraw(); });
+  rfSel.addEventListener("change", rfDraw);
+  rfDraw();
+})();
+</script>
+</body></html>

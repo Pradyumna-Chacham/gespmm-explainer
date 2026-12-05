@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The problem: graphs and SpMM · GE-SpMM Retuned</title><link rel="icon" type="image/svg+xml" href="assets/favicon.svg"><link rel="stylesheet" href="assets/style.css">
+<style>
+.gnode{cursor:pointer}
+.gnode circle{fill:var(--surface-2);stroke:var(--muted);stroke-width:2}
+.gnode.sel circle{fill:var(--accent-soft);stroke:var(--accent);stroke-width:3.5}
+.gnode.src circle{stroke:var(--c2);stroke-width:3.5}
+.gnode:focus{outline:none}
+.gnode:focus circle{stroke-dasharray:5 3}
+.gedge{fill:none;stroke:var(--muted);stroke-width:1.5;opacity:.45}
+.gedge.on{stroke:var(--accent);stroke-width:3.2;opacity:1}
+.gtxt{font-size:15px;fill:var(--ink);text-anchor:middle;font-weight:700;pointer-events:none}
+.gfeat{font-size:14px;fill:var(--body);font-family:'JetBrains Mono',monospace}
+.gw{font-size:13px;fill:var(--muted);text-anchor:middle;font-weight:600}
+.gw.on{fill:var(--accent)}
+</style></head>
+<body><div class="topbar"></div><div class="layout"><nav class="sidebar" aria-label="Pages"></nav>
+<main>
+<div class="kicker">Foundations</div>
+<h1>The problem: graphs and SpMM</h1>
+<p class="lede">A graph neural network spends a large share of its time doing one particular piece of arithmetic: multiplying a huge, mostly empty matrix by a thick, completely full one. This page explains where that arithmetic comes from and why it is worth speeding up.</p>
+<div class="plain"><div class="lbl">In plain words</div><p>A graph is a set of dots joined by lines, and every dot carries a list of numbers. A graph neural network repeatedly replaces each dot's list with a combination of its neighbours' lists. Written as a table of numbers, that "add up my neighbours" step is a matrix multiplication where the first matrix is almost all zeros. That multiplication is the thing our whole project tries to make faster.</p></div>
+<div class="toc"><strong>On this page</strong><ol>
+<li><a href="#graphs">Graphs, nodes, edges and features</a></li>
+<li><a href="#gcn">What a graph neural network layer does</a></li>
+<li><a href="#spmm">Aggregation is a matrix multiplication (SpMM)</a></li>
+<li><a href="#example">A four-node example with real numbers</a></li>
+<li><a href="#widget">Try it: click a node</a></li>
+<li><a href="#cost">How much work is it, and why does it matter</a></li>
+</ol></div>
+
+<h2 id="graphs">Graphs, nodes, edges and features</h2>
+<p>A <a class="term" href="glossary.html#term-graph">graph</a> is a collection of <strong>nodes</strong> (also called vertices) and <strong>edges</strong> (also called links) between them. Think of a social network: each person is a node, and each friendship is an edge. Or think of a library of scientific papers: each paper is a node, and each citation of one paper by another is an edge.</p>
+<p>In machine learning on graphs, every node also carries a <strong>feature vector</strong>: a short list of numbers that describes it. For a paper, the numbers could say which words it uses. For a person, they could describe interests. All nodes use the same number of slots in their list. We call that number <strong>N</strong>, the <a class="term" href="glossary.html#term-n-feature-width">feature width</a>. If every node has 64 numbers, then N = 64.</p>
+<p>Edges can have a direction (paper A cites paper B, but not the other way round) and a weight (a number saying how strong the link is). Our example below uses both.</p>
+<figure>
+<svg viewBox="0 0 800 360" role="img" aria-label="A four-node directed graph drawn next to its four by four adjacency matrix. Each coloured edge arriving at a node appears as a coloured nonzero in that node's row."><defs><marker id="g1-m0" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--c1)"/></marker><marker id="g1-m1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--c2)"/></marker><marker id="g1-m2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--c3)"/></marker><marker id="g1-m3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--c4)"/></marker></defs>
+<text x="160" y="28" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">Graph</text><text x="630" y="28" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">Adjacency matrix A</text><path d="M227.5 71.5 Q160.0 46.0 98.1 69.4" marker-end="url(#g1-m0)" style="stroke:var(--c1);stroke-width:2.5;fill:none"/><text x="161.4" y="51.2" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">5</text><path d="M79.4 217.9 Q104.0 160.0 81.7 107.6" marker-end="url(#g1-m0)" style="stroke:var(--c1);stroke-width:2.5;fill:none"/><text x="104.3" y="166.4" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">2</text><path d="M92.5 88.5 Q160.0 114.0 221.9 90.6" marker-end="url(#g1-m1)" style="stroke:var(--c2);stroke-width:2.5;fill:none"/><text x="158.6" y="118.8" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">3</text><path d="M264 260 C320 300 320 230 272 226" marker-end="url(#g1-m2)" style="stroke:var(--c3);stroke-width:2.5;fill:none"/><text x="322" y="256" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">7</text><path d="M92.5 248.5 Q160.0 274.0 221.9 250.6" marker-end="url(#g1-m2)" style="stroke:var(--c3);stroke-width:2.5;fill:none"/><text x="158.6" y="278.8" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">1</text><path d="M60.6 102.1 Q36.0 160.0 58.3 212.4" marker-end="url(#g1-m3)" style="stroke:var(--c4);stroke-width:2.5;fill:none"/><text x="35.7" y="163.6" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">4</text><path d="M227.5 231.5 Q160.0 206.0 98.1 229.4" marker-end="url(#g1-m3)" style="stroke:var(--c4);stroke-width:2.5;fill:none"/><text x="161.4" y="211.2" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">6</text><circle cx="70" cy="80" r="24" style="fill:var(--surface-2);stroke:var(--ink);stroke-width:1.5"/><text x="70" y="86" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">0</text><circle cx="250" cy="80" r="24" style="fill:var(--surface-2);stroke:var(--ink);stroke-width:1.5"/><text x="250" y="86" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">1</text><circle cx="250" cy="240" r="24" style="fill:var(--surface-2);stroke:var(--ink);stroke-width:1.5"/><text x="250" y="246" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">2</text><circle cx="70" cy="240" r="24" style="fill:var(--surface-2);stroke:var(--ink);stroke-width:1.5"/><text x="70" y="246" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">3</text><text x="471.0" y="60" class="s-muted" font-size="13" text-anchor="middle">col 0</text><text x="432" y="106.0" class="s-muted" font-size="13" text-anchor="end">row 0</text><text x="533.0" y="60" class="s-muted" font-size="13" text-anchor="middle">col 1</text><text x="432" y="168.0" class="s-muted" font-size="13" text-anchor="end">row 1</text><text x="595.0" y="60" class="s-muted" font-size="13" text-anchor="middle">col 2</text><text x="432" y="230.0" class="s-muted" font-size="13" text-anchor="end">row 2</text><text x="657.0" y="60" class="s-muted" font-size="13" text-anchor="middle">col 3</text><text x="432" y="292.0" class="s-muted" font-size="13" text-anchor="end">row 3</text><rect x="442" y="72" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="471.0" y="107.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="504" y="72" width="58" height="58" rx="6" style="fill:var(--c1);fill-opacity:0.28;stroke:var(--c1);stroke-width:2"/><text x="533.0" y="108.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">5</text><rect x="566" y="72" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="595.0" y="107.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="628" y="72" width="58" height="58" rx="6" style="fill:var(--c1);fill-opacity:0.28;stroke:var(--c1);stroke-width:2"/><text x="657.0" y="108.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">2</text><rect x="442" y="134" width="58" height="58" rx="6" style="fill:var(--c2);fill-opacity:0.28;stroke:var(--c2);stroke-width:2"/><text x="471.0" y="170.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">3</text><rect x="504" y="134" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="533.0" y="169.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="566" y="134" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="595.0" y="169.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="628" y="134" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="657.0" y="169.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="442" y="196" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="471.0" y="231.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="504" y="196" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="533.0" y="231.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="566" y="196" width="58" height="58" rx="6" style="fill:var(--c3);fill-opacity:0.28;stroke:var(--c3);stroke-width:2"/><text x="595.0" y="232.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">7</text><rect x="628" y="196" width="58" height="58" rx="6" style="fill:var(--c3);fill-opacity:0.28;stroke:var(--c3);stroke-width:2"/><text x="657.0" y="232.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">1</text><rect x="442" y="258" width="58" height="58" rx="6" style="fill:var(--c4);fill-opacity:0.28;stroke:var(--c4);stroke-width:2"/><text x="471.0" y="294.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">4</text><rect x="504" y="258" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="533.0" y="293.0" class="s-muted" font-size="15" text-anchor="middle">0</text><rect x="566" y="258" width="58" height="58" rx="6" style="fill:var(--c4);fill-opacity:0.28;stroke:var(--c4);stroke-width:2"/><text x="595.0" y="294.0" class="s-ink" font-size="20" text-anchor="middle" font-weight="700">6</text><rect x="628" y="258" width="58" height="58" rx="6" style="fill:var(--surface-2);stroke:var(--line);stroke-width:1"/><text x="657.0" y="293.0" class="s-muted" font-size="15" text-anchor="middle">0</text><text x="630" y="345" class="s-muted" font-size="14" text-anchor="middle">Row i lists the edges that arrive at node i.</text><text x="160" y="345" class="s-muted" font-size="14" text-anchor="middle">Arrow from node k to node i, weight on it.</text>
+</svg>
+<figcaption>Illustration: the four-node example used in the table below. The colours show that row i of A collects the edges arriving at node i. A zero means no edge.</figcaption>
+</figure>
+<p>The GNN benchmark graphs that the GE-SpMM paper used are small citation graphs. Cora has 2708 nodes and 5429 edges, CiteSeer has 3327 nodes and 4732 edges, and PubMed has 19717 nodes and 44338 edges <span class="src">paper Table IV</span>. Our own test set is much wider: 118 matrices, from tiny graphs to millions of nodes, which page 6 describes.</p>
+<figure>
+<svg viewBox="0 0 800 290" role="img" aria-label="Two small graphs side by side. On the left a regular grid where every node has similar degree. On the right one hub node connected to many leaves.">
+<text x="200" y="28" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Regular: everyone is alike</text><text x="600" y="28" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">Skewed: a few hubs, many leaves</text><path d="M100 70 L180 70" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M100 70 L100 150" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M180 70 L260 70" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M180 70 L180 150" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M260 70 L260 150" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M100 150 L180 150" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M100 150 L100 230" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M180 150 L260 150" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M180 150 L180 230" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M260 150 L260 230" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M100 230 L180 230" style="stroke:var(--muted);stroke-width:2;fill:none"/><path d="M180 230 L260 230" style="stroke:var(--muted);stroke-width:2;fill:none"/><circle cx="100" cy="70" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="180" cy="70" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="260" cy="70" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="100" cy="150" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="180" cy="150" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="260" cy="150" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="100" cy="230" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="180" cy="230" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><circle cx="260" cy="230" r="13" style="fill:var(--c1);fill-opacity:.35;stroke:var(--c1);stroke-width:2"/><text x="200" y="270" class="s-muted" font-size="14" text-anchor="middle">Every node has a similar number of neighbours.</text><path d="M600 150 L705.0 150.0" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L694.6 186.9" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L665.5 216.5" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L623.4 232.9" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L576.6 232.9" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L534.5 216.5" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L505.4 186.9" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L495.0 150.0" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L505.4 113.1" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L534.5 83.5" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L576.6 67.1" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L623.4 67.1" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L665.5 83.5" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><path d="M600 150 L694.6 113.1" style="stroke:var(--muted);stroke-width:1.5;fill:none"/><circle cx="705.0" cy="150.0" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="694.6" cy="186.9" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="665.5" cy="216.5" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="623.4" cy="232.9" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="576.6" cy="232.9" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="534.5" cy="216.5" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="505.4" cy="186.9" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="495.0" cy="150.0" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="505.4" cy="113.1" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="534.5" cy="83.5" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="576.6" cy="67.1" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="623.4" cy="67.1" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="665.5" cy="83.5" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="694.6" cy="113.1" r="6" style="fill:var(--c2);fill-opacity:.4;stroke:var(--c2);stroke-width:1.5"/><circle cx="600" cy="150" r="22" style="fill:var(--c5);fill-opacity:.3;stroke:var(--c5);stroke-width:2.5"/><text x="600" y="155" class="s-ink" font-size="14" text-anchor="middle" font-weight="700">hub</text><text x="600" y="270" class="s-muted" font-size="14" text-anchor="middle">One node has most of the edges.</text>
+</svg>
+<figcaption>Illustration, not measured data: a regular grid graph next to a hub-and-leaves graph. Page 2 turns the difference into a number (the CoV) and shows why it matters for the GPU.</figcaption>
+</figure>
+
+<h2 id="gcn">What a graph neural network layer does</h2>
+<p>A <a class="term" href="glossary.html#term-gnn">graph neural network (GNN)</a> learns something about nodes, for example "which topic is this paper about", by letting each node look at its neighbours. The best-known simple version is the <a class="term" href="glossary.html#term-gcn">graph convolutional network (GCN)</a> of Kipf and Welling. One GCN layer does two things for every node, in this order:</p>
+<ol>
+<li><strong>Aggregate.</strong> Collect the feature vectors of the node's neighbours and combine them, usually by a weighted sum. The result is one new vector of N numbers per node.</li>
+<li><strong>Transform.</strong> Multiply that vector by a small learned matrix of weights (this is ordinary dense matrix work, and it is what "learning" adjusts), then apply a simple non-linear function.</li>
+</ol>
+<p>Stack two layers and each node ends up informed by neighbours of neighbours. Our end-to-end tests train a 2-layer GCN for 200 epochs at hidden widths 16, 64 and 256 <span class="src">report §4</span>.</p>
+<figure>
+<svg viewBox="0 0 800 220" role="img" aria-label="A pipeline of four boxes: gather neighbours feature rows, sum them weighted by the adjacency matrix, multiply by a weight matrix, apply an activation. The first two are the sparse aggregate step, the last two the dense transform step."><defs><marker id="g2-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted)"/></marker></defs>
+<rect x="20" y="50" width="160" height="80" rx="10" style="fill:var(--c2);fill-opacity:0.2;stroke:var(--c2);stroke-width:2"/><text x="100" y="87" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">Gather</text><text x="100" y="111" class="s-muted" font-size="13" text-anchor="middle">neighbours' feature rows</text><path d="M182 90 L210 90" marker-end="url(#g2-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="215" y="50" width="160" height="80" rx="10" style="fill:var(--c2);fill-opacity:0.2;stroke:var(--c2);stroke-width:2"/><text x="295" y="87" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">Sum</text><text x="295" y="111" class="s-muted" font-size="13" text-anchor="middle">weighted by A</text><path d="M377 90 L405 90" marker-end="url(#g2-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="410" y="50" width="160" height="80" rx="10" style="fill:var(--c1);fill-opacity:0.2;stroke:var(--c1);stroke-width:2"/><text x="490" y="87" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">Multiply</text><text x="490" y="111" class="s-muted" font-size="13" text-anchor="middle">by weights W</text><path d="M572 90 L600 90" marker-end="url(#g2-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="605" y="50" width="160" height="80" rx="10" style="fill:var(--c1);fill-opacity:0.2;stroke:var(--c1);stroke-width:2"/><text x="685" y="87" class="s-ink" font-size="17" text-anchor="middle" font-weight="700">Activation</text><text x="685" y="111" class="s-muted" font-size="13" text-anchor="middle">non-linear function</text><path d="M22 142 L22 160 L338 160 L338 142" style="stroke:var(--c2);stroke-width:2;fill:none"/><text x="180" y="184" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Aggregate: sparse, this is SpMM</text><text x="180" y="204" class="s-muted" font-size="13" text-anchor="middle">the step this project speeds up</text><path d="M412 142 L412 160 L728 160 L728 142" style="stroke:var(--c1);stroke-width:2;fill:none"/><text x="570" y="184" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Transform: dense</text><text x="570" y="204" class="s-muted" font-size="13" text-anchor="middle">GPUs already do this well</text><text x="400" y="26" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">One GCN layer, for every node at once</text>
+</svg>
+<figcaption>Illustration: the two steps of a layer from the list above. The first two boxes together are the SpMM; the last two are ordinary dense work.</figcaption>
+</figure>
+<p>The aggregation step is the interesting one for us. It touches every edge of the graph, it moves a lot of data, and it does little arithmetic per number moved. The transform step is a regular dense multiplication, which GPUs already do extremely well, and other people have optimised it for decades.</p>
+
+<h2 id="spmm">Aggregation is a matrix multiplication (SpMM)</h2>
+<p>Put the graph into a table. Number the nodes 0 to M-1. Make an M by M table <strong>A</strong> where the entry in row i, column k is the weight of the edge from node k into node i, and is 0 if there is no such edge. This is the <a class="term" href="glossary.html#term-adjacency-matrix">adjacency matrix</a>. Stack all the feature vectors into a table <strong>B</strong> with one row per node and N columns.</p>
+<p>Now "for every node i, add up the weighted feature vectors of its neighbours" is exactly the matrix product</p>
+<p style="text-align:center;font-size:20px;color:var(--ink)"><strong>C = A &times; B</strong></p>
+<p>Row i of C is the aggregated vector for node i. Almost all of A is zeros, because a typical node is connected to a handful of the millions of other nodes. A matrix like that is called <strong>sparse</strong>, and B is <strong>dense</strong> (every entry is stored and used). So the operation is a <strong>sparse matrix times dense matrix</strong> product, or <a class="term" href="glossary.html#term-spmm">SpMM</a> for short. This is also how the GE-SpMM paper frames it: A is the graph, B holds the node features, and the output C holds the aggregated features <span class="src">paper §I</span>.</p>
+<p>In the notation the paper and our report share, A has M rows and K columns (for a graph, K = M), B has K rows and N columns, and C has M rows and N columns <span class="src">paper Table III</span>. The number of nonzeros in A (equivalently, the number of edges) is written nnz.</p>
+<div class="note"><span class="lbl">Related but different</span><p>Multiplying a sparse matrix by a single vector is called <a class="term" href="glossary.html#term-spmv">SpMV</a>. It has been studied for a long time. SpMM is the same idea with N vectors at once, and the extra N columns change which tricks work well. The paper's argument is that SpMV tricks do not carry over cleanly to SpMM <span class="src">paper §I</span>.</p></div>
+<p>How wide is N in practice? We test N in {16, 32, 64, 128, 256, 512} <span class="src">report §4</span>. The paper points to published GNN work that uses feature sizes up to 512, and its own kernel tests use N from 128 to 512 <span class="src">paper §V-A</span>, <span class="src">paper §V-C</span>. Small N and large N behave quite differently on a GPU, and that difference is a running theme of this site.</p>
+
+<h2 id="example">A four-node example with real numbers</h2>
+<p>Here is a tiny graph with four nodes. The same matrix A appears again on the next page, where we store it compactly. A value in row i, column k means "node i receives from node k, with this weight".</p>
+<div class="tbl-wrap"><table>
+<caption>A (4 &times; 4, sparse, 7 nonzeros out of 16 entries) and B (4 &times; 3, dense, so N = 3). The numbers are made up for illustration.</caption>
+<thead><tr><th>A</th><th class="n">col 0</th><th class="n">col 1</th><th class="n">col 2</th><th class="n">col 3</th><th></th><th>B (features)</th><th class="n">f0</th><th class="n">f1</th><th class="n">f2</th></tr></thead>
+<tbody>
+<tr><td>row 0</td><td class="n">0</td><td class="n">5</td><td class="n">0</td><td class="n">2</td><td></td><td>node 0</td><td class="n">1</td><td class="n">0</td><td class="n">2</td></tr>
+<tr><td>row 1</td><td class="n">3</td><td class="n">0</td><td class="n">0</td><td class="n">0</td><td></td><td>node 1</td><td class="n">0</td><td class="n">1</td><td class="n">1</td></tr>
+<tr><td>row 2</td><td class="n">0</td><td class="n">0</td><td class="n">7</td><td class="n">1</td><td></td><td>node 2</td><td class="n">2</td><td class="n">1</td><td class="n">0</td></tr>
+<tr><td>row 3</td><td class="n">4</td><td class="n">0</td><td class="n">6</td><td class="n">0</td><td></td><td>node 3</td><td class="n">1</td><td class="n">1</td><td class="n">1</td></tr>
+</tbody></table></div>
+<p>Take node 0 (row 0 of A). It has two nonzeros: weight 5 from node 1 and weight 2 from node 3. Its aggregated vector is</p>
+<pre><code>C[0] = 5 * B[1] + 2 * B[3]
+     = 5 * [0, 1, 1] + 2 * [1, 1, 1]
+     = [0, 5, 5] + [2, 2, 2]
+     = [2, 7, 7]</code></pre>
+<p>Node 2 has a nonzero on the diagonal (weight 7 from itself) and weight 1 from node 3. A node listening to itself is common in GCNs, so that a node keeps some of its own information:</p>
+<pre><code>C[2] = 7 * B[2] + 1 * B[3] = [14, 7, 0] + [1, 1, 1] = [15, 8, 1]</code></pre>
+<p>The full result is:</p>
+<div class="tbl-wrap"><table>
+<caption>C = A &times; B for the example above.</caption>
+<thead><tr><th>C (aggregated)</th><th class="n">f0</th><th class="n">f1</th><th class="n">f2</th><th>computed as</th></tr></thead>
+<tbody>
+<tr><td>node 0</td><td class="n">2</td><td class="n">7</td><td class="n">7</td><td>5&middot;B[1] + 2&middot;B[3]</td></tr>
+<tr><td>node 1</td><td class="n">3</td><td class="n">0</td><td class="n">6</td><td>3&middot;B[0]</td></tr>
+<tr><td>node 2</td><td class="n">15</td><td class="n">8</td><td class="n">1</td><td>7&middot;B[2] + 1&middot;B[3]</td></tr>
+<tr><td>node 3</td><td class="n">16</td><td class="n">6</td><td class="n">8</td><td>4&middot;B[0] + 6&middot;B[2]</td></tr>
+</tbody></table></div>
+<p>Notice the pattern: every output row is a sum of whole rows of B, scaled by the nonzeros in the matching row of A. Remember that pattern, because every GPU and CPU kernel in this project is a way of doing exactly this, only for millions of rows and hundreds of columns.</p>
+
+<h2 id="widget">Try it: click a node</h2>
+<div class="widget">
+<div class="wtitle">Aggregation on the four-node graph</div>
+<p style="margin:0 0 6px;font-size:15px">Click a node (or use the buttons) to see which neighbours it listens to. Arrows point from the node that sends its features to the node that receives them. Numbers on arrows are the weights (the nonzeros of A).</p>
+<div class="controls" id="g-btns"></div>
+<svg id="g-svg" viewBox="0 0 800 420" role="img" aria-label="A directed graph with four nodes. Clicking a node highlights its incoming edges and shows the weighted sum of its neighbours' feature vectors." style="width:100%;height:auto">
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="s-muted"/></marker>
+<marker id="ahon" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="s-acc"/></marker>
+</defs>
+<g id="g-edges"></g><g id="g-nodes"></g>
+</svg>
+<div class="readout" id="g-out">Click a node.</div>
+</div>
+<p>The one-line version of what you just did: pick row i of A, find its nonzeros, fetch the matching rows of B, scale each by its weight, and add. That is row i of C.</p>
+
+<h2 id="cost">How much work is it, and why does it matter</h2>
+<h3>Counting the arithmetic</h3>
+<p>Each nonzero of A does the following: take one row of B (N numbers), multiply every entry by the nonzero's weight (N multiplications), and add the result into row i of C (N additions). So one nonzero costs <strong>2N floating-point operations</strong> (<a class="term" href="glossary.html#term-flop">flops</a>) and needs N numbers from B <span class="src">report §2</span>. A whole SpMM costs 2 &times; nnz &times; N flops <span class="src">paper §V-A</span>. In the example, that is 2 &times; 7 &times; 3 = 42 flops. (This is my arithmetic from the definition, not a measurement.)</p>
+<p>Notice what is missing: the arithmetic per number moved is tiny. Each number fetched from B is used for exactly two flops (one multiply, one add) and then thrown away. That makes SpMM <a class="term" href="glossary.html#term-memory-bound">memory-bound</a>: the speed limit is how fast numbers can be delivered from memory, not how fast they can be multiplied. In our report, the median arithmetic intensity over profiled calls is 1.22 flops per byte read from main memory, and the best profiled call reached 423 GB/s of the 427 GB/s that a read-only kernel can achieve on our main GPU <span class="src">report §2</span>. Page 3 explains these terms from scratch.</p>
+<h3>Why a faster SpMM matters</h3>
+<p>Aggregation is repeated in every layer, every epoch (one full pass over the training data), in both the forward pass and the backward pass that computes the learning signal <span class="src">paper §I</span>. In the GE-SpMM paper's profile of GCN training on a GTX 1080 Ti, SpMM took about 30% of the GPU time: 33.1% on Cora, 29.3% on CiteSeer and 29.8% on PubMed <span class="src">paper Table I</span>. In our two-layer GCN, SpMM is about 26% of an epoch <span class="src">report §1</span>.</p>
+<figure>
+<svg viewBox="0 0 800 210" role="img" aria-label="A loop of five boxes: layer 1, layer 2, loss, backward pass, update weights, with an arrow from the last box back to the first for the next epoch. SpMM appears in the layers and again in the backward pass."><defs><marker id="g4-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--muted)"/></marker></defs>
+<text x="400" y="24" class="s-ink" font-size="16" text-anchor="middle" font-weight="700">What one training epoch repeats</text><rect x="15" y="50" width="130" height="78" rx="10" style="fill:var(--c2);fill-opacity:0.2;stroke:var(--c2);stroke-width:2"/><text x="80.0" y="86" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Layer 1</text><text x="80.0" y="108" class="s-muted" font-size="12.5" text-anchor="middle">SpMM, then dense</text><path d="M147 89 L171 89" marker-end="url(#g4-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="173" y="50" width="130" height="78" rx="10" style="fill:var(--c2);fill-opacity:0.2;stroke:var(--c2);stroke-width:2"/><text x="238.0" y="86" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Layer 2</text><text x="238.0" y="108" class="s-muted" font-size="12.5" text-anchor="middle">SpMM, then dense</text><path d="M305 89 L329 89" marker-end="url(#g4-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="331" y="50" width="130" height="78" rx="10" style="fill:var(--c6);fill-opacity:0.2;stroke:var(--c6);stroke-width:2"/><text x="396.0" y="86" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Loss</text><text x="396.0" y="108" class="s-muted" font-size="12.5" text-anchor="middle">vs the labels</text><path d="M463 89 L487 89" marker-end="url(#g4-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="489" y="50" width="130" height="78" rx="10" style="fill:var(--c2);fill-opacity:0.2;stroke:var(--c2);stroke-width:2"/><text x="554.0" y="86" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Backward pass</text><text x="554.0" y="108" class="s-muted" font-size="12.5" text-anchor="middle">SpMM again</text><path d="M621 89 L645 89" marker-end="url(#g4-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><rect x="647" y="50" width="130" height="78" rx="10" style="fill:var(--c1);fill-opacity:0.2;stroke:var(--c1);stroke-width:2"/><text x="712.0" y="86" class="s-ink" font-size="15" text-anchor="middle" font-weight="700">Update</text><text x="712.0" y="108" class="s-muted" font-size="12.5" text-anchor="middle">adjust weights</text><path d="M712.0 130 L712.0 170 L80.0 170 L80.0 132" marker-end="url(#g4-a)" style="stroke:var(--muted);stroke-width:2;fill:none"/><text x="400" y="196" class="s-muted" font-size="14" text-anchor="middle">next epoch: same steps again, on the same graph</text>
+</svg>
+<figcaption>Illustration of the repetition described above: SpMM runs in every layer, in the forward and the backward pass, every epoch. The test network has two layers and trains for 200 epochs <span class="src">report §4</span>.</figcaption>
+</figure>
+<div class="note"><span class="lbl">What 26% means for the ceiling</span><p>If SpMM is 26% of an epoch, then even an infinitely fast SpMM would shorten the epoch by at most a factor of 1 / (1 - 0.26), about 1.35 (my arithmetic, a standard Amdahl's-law bound). That is why the report says SpMM's share caps the end-to-end gain <span class="src">report §5</span>. The 1.48&times; per-epoch figure on page 7 is a different comparison, our whole epoch against the fastest existing library's epoch, so do not read it against this bound.</p></div>
+<p>So SpMM is a large, regular chunk of GNN time, which makes it a natural target. The next page shows how the sparse matrix is stored in memory, which decides everything about how the kernel can walk through it.</p>
+
+<section class="learn"><h2>Learn more</h2><ul>
+<li><a href="https://arxiv.org/abs/1609.02907">Kipf and Welling, Semi-Supervised Classification with Graph Convolutional Networks</a> <span class="why">the paper that defined the GCN layer used here</span></li>
+<li><a href="https://distill.pub/2021/gnn-intro/">Distill, A Gentle Introduction to Graph Neural Networks</a> <span class="why">interactive pictures of nodes, edges and message passing</span></li>
+<li><a href="https://pytorch-geometric.readthedocs.io/">PyTorch Geometric</a> and <a href="https://www.dgl.ai/">DGL</a> <span class="why">the frameworks whose aggregation step is the SpMM we study</span></li>
+<li><a href="https://en.wikipedia.org/wiki/Sparse_matrix">Wikipedia, Sparse matrix</a> <span class="why">what "mostly zeros" buys you</span></li>
+<li><a href="https://arxiv.org/abs/2007.03179">GE-SpMM paper (arXiv)</a> <span class="why">Fig. 1 draws the graph-to-matrix picture shown above</span></li>
+</ul></section>
+<nav class="pager"></nav>
+</main></div>
+<script src="assets/site.js"></script>
+<script>
+(function () {
+  var NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, parent) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  // A from the CSR example: edges src -> dst with weight
+  var EDGES = [[1,0,5],[3,0,2],[0,1,3],[2,2,7],[3,2,1],[0,3,4],[2,3,6]];
+  var B = [[1,0,2],[0,1,1],[2,1,0],[1,1,1]];
+  var POS = [[200,110],[600,110],[600,310],[200,310]];
+  var R = 30;
+  var gE = document.getElementById("g-edges"), gN = document.getElementById("g-nodes");
+  var edgeEls = [], wEls = [], nodeEls = [];
+  function unit(dx, dy) { var l = Math.sqrt(dx*dx + dy*dy) || 1; return [dx/l, dy/l]; }
+  EDGES.forEach(function (e, idx) {
+    var s = POS[e[0]], d = POS[e[1]], path, lx, ly;
+    if (e[0] === e[1]) {
+      var x = s[0], y = s[1];
+      path = "M" + (x + 22) + "," + (y - 22) + " C" + (x + 95) + "," + (y - 80) + " " + (x + 95) + "," + (y + 80) + " " + (x + 24) + "," + (y + 20);
+      lx = x + 88; ly = y + 5;
+    } else {
+      var mx = (s[0] + d[0]) / 2, my = (s[1] + d[1]) / 2, u = unit(d[0] - s[0], d[1] - s[1]);
+      var cx = mx - u[1] * 34, cy = my + u[0] * 34;
+      var a = unit(cx - s[0], cy - s[1]), b = unit(cx - d[0], cy - d[1]);
+      var p0 = [s[0] + a[0] * R, s[1] + a[1] * R], p2 = [d[0] + b[0] * (R + 7), d[1] + b[1] * (R + 7)];
+      path = "M" + p0[0] + "," + p0[1] + " Q" + cx + "," + cy + " " + p2[0] + "," + p2[1];
+      lx = 0.25 * p0[0] + 0.5 * cx + 0.25 * p2[0]; ly = 0.25 * p0[1] + 0.5 * cy + 0.25 * p2[1];
+    }
+    var p = el("path", { d: path, "class": "gedge", "marker-end": "url(#ah)" }, gE);
+    var t = el("text", { x: lx, y: ly - 5, "class": "gw" }, gE); t.textContent = String(e[2]);
+    edgeEls.push(p); wEls.push(t);
+  });
+  POS.forEach(function (p, i) {
+    var g = el("g", { "class": "gnode", tabindex: "0", role: "button", "aria-label": "Node " + i }, gN);
+    el("circle", { cx: p[0], cy: p[1], r: R }, g);
+    var t = el("text", { x: p[0], y: p[1] + 5, "class": "gtxt" }, g); t.textContent = String(i);
+    var ft = el("text", { x: p[0] < 400 ? p[0] - 52 : p[0] + 40, y: p[1] + 48, "class": "gfeat", "text-anchor": p[0] < 400 ? "end" : "start" }, g);
+    ft.textContent = "B[" + i + "] = [" + B[i].join(", ") + "]";
+    g.addEventListener("click", function () { select(i); });
+    g.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); select(i); } });
+    nodeEls.push(g);
+  });
+  var btns = document.getElementById("g-btns");
+  [0,1,2,3].forEach(function (i) {
+    var b = document.createElement("button"); b.type = "button"; b.textContent = "Node " + i;
+    b.addEventListener("click", function () { select(i); }); btns.appendChild(b);
+  });
+  var out = document.getElementById("g-out");
+  function vec(v) { return "[" + v.join(", ") + "]"; }
+  function select(i) {
+    var srcs = [], lines = [], acc = [0,0,0], terms = [], sums = [];
+    EDGES.forEach(function (e, idx) {
+      var on = e[1] === i;
+      edgeEls[idx].setAttribute("class", "gedge" + (on ? " on" : ""));
+      edgeEls[idx].setAttribute("marker-end", on ? "url(#ahon)" : "url(#ah)");
+      wEls[idx].setAttribute("class", "gw" + (on ? " on" : ""));
+      if (on) srcs.push(e);
+    });
+    nodeEls.forEach(function (g, k) {
+      var isSrc = srcs.some(function (e) { return e[0] === k; });
+      g.setAttribute("class", "gnode" + (k === i ? " sel" : "") + (isSrc && k !== i ? " src" : ""));
+    });
+    srcs.forEach(function (e) {
+      var scaled = B[e[0]].map(function (x) { return x * e[2]; });
+      terms.push(e[2] + " * " + vec(B[e[0]]));
+      sums.push(vec(scaled));
+      for (var c = 0; c < 3; c++) acc[c] += scaled[c];
+    });
+    var who = srcs.map(function (e) { return "node " + e[0] + " (weight " + e[2] + (e[0] === i ? ", itself" : "") + ")"; }).join(", ");
+    out.textContent = "Node " + i + " listens to: " + who + "\n" +
+      "C[" + i + "] = " + terms.join(" + ") + "\n" +
+      "     = " + sums.join(" + ") + "\n" +
+      "     = " + vec(acc) + "\n" +
+      "flops for this row: 2 * N * (nonzeros in row) = 2 * 3 * " + srcs.length + " = " + (6 * srcs.length);
+  }
+  select(0);
+})();
+</script>
+</body></html>

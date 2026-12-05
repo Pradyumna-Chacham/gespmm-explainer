@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code, data and reproducing · GE-SpMM Retuned</title><link rel="icon" type="image/svg+xml" href="assets/favicon.svg"><link rel="stylesheet" href="assets/style.css"></head>
+<body><div class="topbar"></div><div class="layout"><nav class="sidebar" aria-label="Pages"></nav>
+<main>
+<div class="kicker">Reference</div>
+<h1>Code, data and reproducing</h1>
+<p class="lede">Where the code and measurements live, how to build and run them, and how a number in the report traces back to a job.</p>
+<div class="plain"><div class="lbl">In plain words</div><p>Everything is in one code repository: the kernels, the scripts that ran the experiments, a log of every decision, and the measurements as compact data files with checksums. This page says what is where, how to build it, and how a number in the report is produced, so that you can check it or rerun part of it.</p></div>
+<div class="toc"><strong>On this page</strong><ol><li><a href="#where">Where the code lives</a></li><li><a href="#layout">Repository layout</a></li><li><a href="#build">Building</a></li><li><a href="#data">The data</a></li><li><a href="#number">How a number is produced</a></li><li><a href="#hw">Hardware</a></li></ol></div>
+
+<h2 id="where">Where the code lives</h2>
+<p>The repository is <a href="https://github.com/pchacha2_ncstate/gespmm-retuned">github.com/pchacha2_ncstate/gespmm-retuned</a>. The report says the submitted code is at tag <code>v2.0</code>. At the time this page was written, the local clone we checked had these tags <span class="src">git tag, local clone</span>:</p>
+<div class="tbl-wrap"><table>
+<thead><tr><th>tag</th><th>meaning (from the tag message)</th></tr></thead>
+<tbody>
+<tr><td><code>v1.9-baseline</code></td><td>Baseline before the Dec 7 sprint (GPU, CPU, engineering parts)</td></tr>
+<tr><td><code>v2.0-gpu</code></td><td>GPU code freeze: portfolio selector, fp16/bf16 with doubled VEC, pipelined loop off. All GPU results come from this tag.</td></tr>
+<tr><td><code>v2.0-cpu</code></td><td>CPU freeze: non-temporal stores default, bf16 B opt-in, three other optimisations rejected.</td></tr>
+</tbody></table></div>
+<p>A tag named exactly <code>v2.0</code> was not in that clone, so if you need the submission commit, check the repository's tag list rather than relying on this page. The commit-hash map for history before Nov 28 is in <code>docs/commit-map.txt</code>.</p>
+<div class="warn"><span class="lbl">README is behind</span><p>The top-level <code>README.md</code> still says "work in progress" and lists a decision tree as the selector, an early plan. The shipped selector is the nearest-neighbour model on page <a href="09-selector.html">9</a>. Where the README and the files disagree, trust the files and <code>docs/DECISIONS.md</code>.</p></div>
+
+<h2 id="layout">What is in the repository</h2>
+<div class="tbl-wrap"><table>
+<caption>Top-level layout, from the checkout.</caption>
+<thead><tr><th>path</th><th>contents</th></tr></thead>
+<tbody>
+<tr><td><code>gpu/</code></td><td>CUDA kernels and the GPU benchmark: <code>gespmm.cuh</code> (our row-split kernel family), <code>merge_spmm.cuh</code> (merge path), <code>legacy_kernels.cuh</code> (the authors' kernels, for comparison), <code>cusparse_spmm.cuh</code>, <code>external_spmm.cuh</code> (dgSPARSE and Sputnik wrappers), <code>bench_gpu.cu</code>.</td></tr>
+<tr><td><code>cpu/</code></td><td>OpenMP kernels (<code>spmm_cpu.cpp</code>, with AVX-512, AVX2 and scalar builds) and <code>bench_cpu.cpp</code>.</td></tr>
+<tr><td><code>include/</code></td><td>Shared headers: CSR, features, merge-path partitioning, the generated selector and rulebook (<code>selector_generated.hpp</code>, <code>rulebook_generated.hpp</code>, <code>selector_topk.hpp</code>), reference implementation.</td></tr>
+<tr><td><code>torch_ext/</code></td><td>The PyTorch operator (package <code>gespmm</code>) and the GCN benchmark scripts.</td></tr>
+<tr><td><code>tests/</code></td><td>Unit tests for CSR, generator, reference, merge path, relabelling, rulebook, selector, CPU kernels and GPU kernels.</td></tr>
+<tr><td><code>tools/</code></td><td>Matrix conversion and generation, STREAM and GPU bandwidth tools, the authors-versus-ours ablation (<code>legacy_ablation.cu</code>).</td></tr>
+<tr><td><code>scripts/</code></td><td>Campaign control (<code>run_all.sh</code>, <code>status.sh</code>, <code>resubmit_failed.sh</code>), Slurm jobs (<code>scripts/slurm/</code>), analysis (<code>scripts/analysis/</code>), data tools (<code>scripts/data/</code>), ARC setup (<code>env_arc.sh</code>, <code>scripts/arc/</code>).</td></tr>
+<tr><td><code>results/</code></td><td>Experiment index, analysis outputs and summaries. Raw CSVs are not in git.</td></tr>
+<tr><td><code>dist/</code></td><td>The Parquet data release: <code>results-parquet/</code> and <code>results-parquet.tar</code> with its <code>.sha256</code>.</td></tr>
+<tr><td><code>docs/</code></td><td><code>DECISIONS.md</code> (every decision with its evidence), <code>MODEL_CARD.md</code> (the selector), <code>commit-map.txt</code>.</td></tr>
+<tr><td><code>container/</code></td><td>Singularity definition file and its README.</td></tr>
+</tbody></table></div>
+<p>The report's own LaTeX source is kept outside the repository (decision D-211).</p>
+
+<h2 id="build">Building</h2>
+<p>The project builds with CMake (3.24 or newer) and, for the GPU part, CUDA 12.x. The report's results use CUDA 12.9 (nvcc 12.9) <span class="src">report §4</span>. From the repository root:</p>
+<pre><code>cmake -S . -B build            # GPU targets switch on automatically when nvcc is found
+cmake --build build -j
+ctest --test-dir build</code></pre>
+<p>CPU only: add <code>-DGESPMM_ENABLE_CUDA=OFF</code>. The default CUDA architectures are 61, 75, 86, 89 and 120 (Pascal to Blackwell). The MKL and AOCL-Sparse baselines build only if CMake finds them (<code>GESPMM_ENABLE_MKL</code>, <code>GESPMM_ENABLE_AOCL</code>); to match our CPU build on ARC pass <code>-DGESPMM_CPU_MARCH=znver4</code> (the container README says so). The <code>kernels</code> test skips itself on a machine without a GPU.</p>
+<h3>On ARC</h3>
+<p>On the NC State ARC cluster, <code>source scripts/env_arc.sh</code> first. It loads the <code>nvhpc/25.5</code> module (CUDA 12.9, the only installed toolkit covering Pascal to Blackwell) and fixes the include and library paths for cuSPARSE. Builds and benchmarks belong in Slurm jobs, not on the login node.</p>
+<h3>The PyTorch operator</h3>
+<p>The operator needs a CUDA toolkit and a PyTorch with CUDA. From the repository root <span class="src">torch_ext/README.md</span>:</p>
+<pre><code>pip install --no-build-isolation .</code></pre>
+<p>Set <code>TORCH_CUDA_ARCH_LIST="8.9;12.0"</code> to limit the architectures. Without installing, <code>torch_ext/gespmm_op.py</code> builds the same extension just in time on first use. Basic use:</p>
+<pre><code>from gespmm import Graph, spmm
+g = Graph.from_scipy(A)          # once per graph (builds the transpose and selector features)
+Y = spmm(g, X)                   # config="auto" is the default
+Yh = spmm(g, X, config="hybrid") # opt-in: time the top 4 configs on the first calls</code></pre>
+<p>Features may be float32, float16 or bfloat16 (sum aggregation). Other config values are <code>"paper"</code>, <code>"merge"</code>, <code>"rulebook"</code> or an explicit tuple. Test it on a GPU node with <code>python torch_ext/test_op.py</code>.</p>
+<h3>The container</h3>
+<p><code>container/gespmm.def</code> builds a Singularity (3.7) image with the toolchain: CUDA 12.9.2 on Ubuntu 22.04, gcc 12, CMake 3.30, oneAPI MKL 2026.1, and a conda environment with Python 3.11, numpy, pandas, scipy, scikit-learn and PyTorch (cu128 wheels). The repository is not copied in; you run the container from a checkout. AOCL-Sparse is not in the image, so CMake skips that baseline there. The build recipe and its assumptions (for example that <code>--fakeroot</code> works for your account) are in <code>container/README.md</code>; that README says these assumptions were not verified from the author's Mac.</p>
+
+<h2 id="data">The data</h2>
+<p>The measurements are released as Parquet tables with checksums, as the report says. In the checkout they are under <code>dist/</code> <span class="src">dist/results-parquet/manifest.json</span>:</p>
+<ul>
+<li><code>dist/results-parquet/</code>: partitioned Parquet files for the tables <code>gpu</code> (659,820 rows), <code>cpu</code> (37,846), <code>torch</code> (1,054), <code>ncu</code> (3,366), <code>maxagg</code> (168) and <code>traces</code> (178), a <code>manifest.json</code> and a <code>SHA256SUMS</code> file.</li>
+<li><code>dist/results-parquet.tar</code> (about 76 MB) and <code>results-parquet.tar.sha256</code>. The tarball's SHA-256 is <code>e20d41579ffafbbc81d5c5d301ea1432aec7350ac2e097a0a64cbacf5251127d</code>.</li>
+</ul>
+<p>To fetch and verify a copy from a release page, <code>scripts/fetch_results.sh</code> downloads <code>results-parquet.tar</code> and its checksum from a release URL that <em>you</em> pass (it has no URL built in), checks the tarball, unpacks it to <code>results/parquet/</code> and checks <code>SHA256SUMS</code> inside. We do not state here that a release exists at any particular address. The analysis code reads <code>results/parquet/</code> when it is present.</p>
+<pre><code>bash scripts/fetch_results.sh https://github.com/OWNER/REPO/releases/download/TAG</code></pre>
+<p>The raw CSV files (the Slurm outputs) are not in git. <code>results/EXPERIMENTS.md</code> lists every experiment with its question, decision entry, figures it feeds, commit, hosts, Slurm job numbers and dates, and is generated by <code>scripts/data/make_experiment_index.py</code> from the sidecar files. A value shown as "unknown" there is not recorded anywhere we could find.</p>
+
+<h2 id="number">How a number gets into the report</h2>
+<figure><svg viewBox="0 0 800 330" role="img" aria-label="Pipeline from a Slurm job to a number in the report: Slurm job, raw CSV files, Parquet tables, analysis scripts, SUMMARY.md and numbers.tex, report."><rect x="10" y="20" width="170" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="95" y="46" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">Slurm job</text><text x="95" y="66" font-size="12.5" text-anchor="middle" class="s-body">scripts/run_all.sh</text><rect x="220" y="20" width="170" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="305" y="46" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">raw CSV + sidecar</text><text x="305" y="66" font-size="12.5" text-anchor="middle" class="s-body">results/raw/ (not in git)</text><rect x="430" y="20" width="170" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="515" y="46" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">Parquet tables</text><text x="515" y="66" font-size="12.5" text-anchor="middle" class="s-body">dist/ + SHA256SUMS</text><rect x="620" y="20" width="170" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="705" y="46" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">analysis scripts</text><text x="705" y="66" font-size="12.5" text-anchor="middle" class="s-body">scripts/analysis/</text><line x1="180" y1="52" x2="218" y2="52" style="stroke:var(--muted)" stroke-width="2"/><polygon points="212,46 220,52 212,58" class="s-muted"/><line x1="390" y1="52" x2="428" y2="52" style="stroke:var(--muted)" stroke-width="2"/><polygon points="422,46 430,52 422,58" class="s-muted"/><line x1="600" y1="52" x2="638" y2="52" style="stroke:var(--muted)" stroke-width="2"/><polygon points="632,46 640,52 632,58" class="s-muted"/><line x1="705" y1="84" x2="705" y2="132" style="stroke:var(--muted)" stroke-width="2"/><polygon points="699,126 705,136 711,126" class="s-muted"/><rect x="560" y="140" width="230" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="675" y="166" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">summaries</text><text x="675" y="186" font-size="12.5" text-anchor="middle" class="s-body">results/analysis*/SUMMARY.md</text><rect x="300" y="140" width="230" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="415" y="166" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">numbers.tex</text><text x="415" y="186" font-size="12.5" text-anchor="middle" class="s-body">make_numbers.py</text><rect x="40" y="140" width="230" height="64" rx="8" class="s-acc-soft" style="stroke:var(--line)"/><text x="155" y="166" font-size="13.5" font-weight="700" text-anchor="middle" class="s-ink">the report</text><text x="155" y="186" font-size="12.5" text-anchor="middle" class="s-body">every number is a macro</text><line x1="560" y1="172" x2="534" y2="172" style="stroke:var(--muted)" stroke-width="2"/><polygon points="540,166 530,172 540,178" class="s-muted"/><line x1="300" y1="172" x2="274" y2="172" style="stroke:var(--muted)" stroke-width="2"/><polygon points="280,166 270,172 280,178" class="s-muted"/><text x="400" y="250" font-size="13.5" text-anchor="middle" class="s-body">Each Slurm job writes a .meta.jsonl sidecar (commit, host, job id, date) beside its CSV.</text><text x="400" y="274" font-size="13.5" text-anchor="middle" class="s-body">results/EXPERIMENTS.md is generated from those sidecars, so each number traces back to a job.</text></svg><figcaption>From a job to a number. The raw CSVs stay on the cluster; the Parquet release carries the same rows with checksums.</figcaption></figure>
+<ol>
+<li><strong>Slurm job.</strong> <code>scripts/run_all.sh</code> submits the experiments as Slurm arrays with dependencies, with settings in <code>scripts/campaign.env</code> (feature widths 16 to 512, partition names, node caps). <code>status.sh</code> shows progress and flagged rows, and <code>resubmit_failed.sh</code> re-queues only what is missing.</li>
+<li><strong>Raw CSV.</strong> Each benchmark process writes rows with its commit, host and run identifiers.</li>
+<li><strong>Analysis.</strong> <code>scripts/analyze.sh</code> and the scripts in <code>scripts/analysis/</code> (for example <code>z1_analysis.py</code>, <code>sel_eval.py</code>, <code>cpu_scaling.py</code>) turn rows into figures, tables and <code>SUMMARY.md</code> files such as <code>results/analysis_sel/SUMMARY.md</code>.</li>
+<li><strong>Macros.</strong> <code>scripts/analysis/make_numbers.py</code> writes the numbers file the report reads, so a figure in the text is a macro, not a retyped value.</li>
+</ol>
+<p>Every design choice and every result is logged, with a baseline, our change, the reason, the alternatives and the evidence, in <code>docs/DECISIONS.md</code>. The "D-nnn" tags on this site point to entries there.</p>
+
+<h2 id="hw">Hardware used</h2>
+<div class="tbl-wrap"><table>
+<caption>Hardware, all on the NC State ARC cluster. <span class="src">report §4</span></caption>
+<thead><tr><th>role</th><th>device</th></tr></thead>
+<tbody>
+<tr><td>main GPU</td><td>RTX 5060 Ti (Blackwell, sm_120, 36 SMs, 32 MB L2, 448 GB/s spec); nvcc 12.9</td></tr>
+<tr><td>other GPUs</td><td>Quadro P4000 (2 MB L2), RTX 2080 Super (4 MB), RTX A4000 (4 MB), RTX 4060 Ti (34 SMs, 32 MB), RTX PRO 6000 Max-Q (188 SMs, 128 MB)</td></tr>
+<tr><td>CPU</td><td>AMD EPYC 9115 (Zen 5), 16 cores, two CCDs, 32 MB L3; seven identical nodes; g++ 12.4</td></tr>
+<tr><td>baselines</td><td>cuSPARSE (CUDA 12.9), dgSPARSE, Sputnik, MKL 2026.1, AOCL-Sparse 6.0; DGL, PyG and torch.sparse for end-to-end</td></tr>
+</tbody></table></div>
+<p>Clocks could not be locked on ARC (no root access), which is one reason the report states ranges (page <a href="11-limits.html">11</a>). Running the full campaign needs access to a similar cluster; the dress-rehearsal command <code>bash scripts/run_all.sh phase1 --mini</code> (about 30 minutes on five small matrices, per the README) is the cheap way to check a setup.</p>
+
+<section class="learn"><h2>Learn more</h2><ul><li><a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">CUDA C++ Programming Guide</a> <span class="why">for building and running the GPU part.</span></li><li><a href="https://pytorch-geometric.readthedocs.io/">PyTorch Geometric</a> <span class="why">one of the frameworks the operator is compared against.</span></li><li><a href="https://www.dgl.ai/">DGL</a> <span class="why">the other framework in the end-to-end comparison.</span></li><li><a href="https://github.com/dgSPARSE/dgSPARSE-Lib">dgSPARSE</a> <span class="why">a library baseline you can build to check our comparison.</span></li></ul></section>
+<nav class="pager"></nav>
+</main></div>
+<script src="assets/site.js"></script>
+
+</body></html>
